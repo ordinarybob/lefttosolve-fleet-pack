@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
-  "pack_version": "0.1.0",
+  "pack_version": "1.0.0",
   "min_fleet_version": "0.4.4",
   "repo": "ordinarybob/lefttosolve-fleet-pack",
-  "updated_utc": "2026-12-30T18:13:31Z",
+  "updated_utc": "2026-12-30T19:47:09Z",
   "files": [
     {
       "path": "knowledge/LEAN4_PATTERNS.md",
@@ -14,14 +14,14 @@
     {
       "path": "knowledge/FLEET_SOP.md",
       "category": "fleet_sop",
-      "bytes": 19707,
-      "sha256": "35b807898f298263e2cc77eb22bdd531e93079e6197c4c1a9602421429dc4903"
+      "bytes": 20185,
+      "sha256": "582388f522867cc2af22f1087348456b2b60b325d3c17e82043c491eb5ae7b97"
     },
     {
       "path": "rules/failure_clusters.json",
       "category": "failure_clusters",
-      "bytes": 3113,
-      "sha256": "c43e4bbd6cb09bed12a2baed521006a4a8caa239bfb3c8dda9e0819d502700ed"
+      "bytes": 3153,
+      "sha256": "63262c2b59f85f43ee615e9a729273709556a61fac7f7c78cdb139f4aa02160f"
     },
     {
       "path": "rules/discovery_priors.json",

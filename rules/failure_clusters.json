@@ -34,7 +34,7 @@
     },
     {
       "category": "reported_elsewhere",
-      "pattern": "reported|flagged|refuted",
+      "pattern": "reported|flagged|refuted|statement_under_review|desk\\s+withheld",
       "flags": "i"
     },
     {

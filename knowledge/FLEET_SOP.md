@@ -57,6 +57,7 @@
 - **Tier 1 (Empirically Proven Engine — Highest Verified Solves/Hour):**
   1. **Depth `1–3` Urgent Fast-Win Leaves & Untouched `0/k` `H1`/`H2` Gems (`lts-fleet discover next --mode tree`):** Own partial trees (`P0_own_partial`), known closers (`P0a_known_closers`), and untouched `0/k` `P3_untouched_gems` (`depth <= 3` default; `depth >= 4` blocked by `claim` exit code `7`). Discovery floats `[URGENT-FAST-WIN]` leaves (`SELF_PROVED`, `NOT_NONEMPTY`, `VACUOUS`, `FINITE`), penalizes survivorship-biased lone community `H3`/`H4` leftovers, filters reported/flagged/refuted roots and `FAMOUS_BODY_KW` leaves, and honors live Overseer boosts/suppressions in `claims/strategy.json` (`lts-fleet overseer strategy show|set|reset`).
   2. **Compact Vetted Direct Roots (`depth = 0`, `--mode root` when Overseer directs or tree queue is empty):** Smallest statement files in high-yield families (`mo`, `mse`, `arxiv`, `opg`, `oeis`, `erdos`, `wp`) sorted *before* live vetting.
+     - **Desk `steps_paused` fallback:** When the desk temporarily pauses reduction step leases (`steps_paused`), switch to compact unsplit depth-0 roots via `lts-fleet discover next --mode root`, verify no proof, direct reduction, or competing open PR exists upstream before drafting, and return to `--mode tree` once step leases resume.
 - **Tier 2 (Opt-In Only):**
   - Partial-work rescues (`claims/rescue/`) are **OFF by default** (`include_rescues: false`) after live data showed `0/16` conversion from recycled timeouts. Only work rescues when the Overseer explicitly enables them in `claims/strategy.json`.
 - **Tier 3 (Avoid — Blocked by Default in `lts-fleet claim`):**
@@ -85,7 +86,7 @@ Before writing production Lean code:
    - **Shared generator reuse law:** Before writing a bespoke Python/C++/Lean generator for a structured family, check whether a sibling workspace already has a verified generator for that family on disk; copy it **read-only** into your own `scratch/` and run your disjoint claimed leaves immediately.
    - Put `#check` probes in `workers/solver-<x>/scratch/probe.lean` and run `lts-fleet compile --worker <x> --file workers/solver-<x>/scratch/probe.lean` (`compile` auto-skips submission lint on `scratch/` files and prints `#check`/`info:` output cleanly on exit `0`).
 2. **Modular Authoring & Monolithic-Scratch Cap (`<= 1,850 KiB` Proofs / `<= 512 KiB` Reductions & Statements):**
-   - Split large proofs into clean scratch parts (`<= 300` lines each), compile incrementally, and assemble into `<= 1,600 KiB` `proofs/<id>.lean` via `lts-fleet inline` or a small Python script (avoids giant edit/output failures).
+   - Split large proofs into clean scratch parts (`<= 300` lines each), compile incrementally, and assemble into `<= 1,600 KiB` `proofs/<id>.lean` via `lts-fleet inline` or a small Python script (avoids giant edit/output failures). For proofs over ~800 lines needing many edits, patch deterministically via a small scratch Python script instead of huge multi-hunk edits.
    - **Monolithic-scratch cap:** Never iterate `> 2` benchmark passes on a `> 1,850 KiB` scratch `.lean` file; switch immediately to `<= 1,600 KiB` production layout, `lts-fleet inline`, or a multi-file atomic split.
 3. **Fast Stage & Compile:**
    ```bash

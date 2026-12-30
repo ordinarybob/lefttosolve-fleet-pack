@@ -1,0 +1,6 @@
+.DS_Store
+Thumbs.db
+desktop.ini
+*.tmp
+*.bak
+.release_privacy_denylist.txt

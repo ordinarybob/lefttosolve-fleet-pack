@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "pack_version": "0.1.0",
+  "min_fleet_version": "0.4.5",
+  "repo": "ordinarybob/lefttosolve-fleet-pack",
+  "updated_utc": "2026-12-30T17:57:10Z",
+  "files": [
+    {
+      "path": "knowledge/LEAN4_PATTERNS.md",
+      "category": "lean_patterns",
+      "bytes": 22046,
+      "sha256": "c5e4bae91a0e27da6dab1ca366e6e01d294540533e5655844e25b11a7f85f570"
+    },
+    {
+      "path": "knowledge/FLEET_SOP.md",
+      "category": "fleet_sop",
+      "bytes": 19707,
+      "sha256": "35b807898f298263e2cc77eb22bdd531e93079e6197c4c1a9602421429dc4903"
+    },
+    {
+      "path": "rules/failure_clusters.json",
+      "category": "failure_clusters",
+      "bytes": 3113,
+      "sha256": "c43e4bbd6cb09bed12a2baed521006a4a8caa239bfb3c8dda9e0819d502700ed"
+    },
+    {
+      "path": "rules/discovery_priors.json",
+      "category": "discovery_priors",
+      "bytes": 1257,
+      "sha256": "e3ea2714660469d8761b5fe7d3bc6a289835ba22b03a92a297889b87375b98aa"
+    },
+    {
+      "path": "prompts/README.md",
+      "category": "prompts",
+      "bytes": 603,
+      "sha256": "b105d52789d834f558e79925f7db2ed76be97893b21a10eaec1eaa56c0e6b750"
+    },
+    {
+      "path": "intake/README.md",
+      "category": "intake",
+      "bytes": 855,
+      "sha256": "44e7970d280e23da5eb7892f2922b879da7bcdf83e27a31a09e725678ed72fc2"
+    }
+  ]
+}

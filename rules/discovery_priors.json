@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "description": "Default declarative discovery parameters and empirical family priors for LeftToSolve Fleet.",
+  "defaults": {
+    "max_depth": 3,
+    "min_solve_rate_sample": 3,
+    "adjustment_bounds": [-12.0, 10.0]
+  },
+  "families": {
+    "mo": {
+      "label": "MathOverflow",
+      "priority_hint": 0.0,
+      "notes": "Often contains research-level questions; verify no open conjecture core before committing deep compute."
+    },
+    "mse": {
+      "label": "Math Stack Exchange",
+      "priority_hint": 1.0,
+      "notes": "Strong yield on self-contained proofs and elementary lemmas."
+    },
+    "oeis": {
+      "label": "OEIS",
+      "priority_hint": 1.0,
+      "notes": "Good yield when paired with certified recurrence or finite-case checks."
+    },
+    "opg": {
+      "label": "OPG",
+      "priority_hint": 0.0,
+      "notes": "Screen statement faithfulness and open PR duplicates first."
+    },
+    "erdos": {
+      "label": "Erdos",
+      "priority_hint": -1.0,
+      "notes": "Check for open core statements or existing competing PRs before claiming."
+    },
+    "arxiv": {
+      "label": "arXiv",
+      "priority_hint": 0.0,
+      "notes": "Prefer bounded sub-lemmas and sparse lazy-fetch screening."
+    }
+  }
+}

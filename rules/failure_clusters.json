@@ -1,0 +1,110 @@
+{
+  "schema_version": 1,
+  "description": "Declarative failure and scratch-work classification patterns consumed by LeftToSolve Fleet telemetry analysis.",
+  "failure_patterns": [
+    {
+      "category": "open_pr_duplicate",
+      "pattern": "\\bopen\\s+(?:github\\s+)?pr\\b|\\bcompeting\\s+(?:root\\s+)?pr\\b|\\bduplicate\\s+(?:pr|submission)\\b",
+      "flags": "i"
+    },
+    {
+      "category": "open_conjecture_core",
+      "pattern": "open\\s+(?:problem|conjecture|core|question|case|branch)|remains\\s+open|leaves?\\s+[^\\n]{0,40}\\bopen\\b|still\\s+open|conjecture|unsolved|famous|research[\\s_-]*core|millennium|riemann|collatz|goldbach",
+      "flags": "i"
+    },
+    {
+      "category": "false_or_misstated",
+      "pattern": "\\bfalse\\b|counterexample|\\bcex\\b|mis-?stated|unfaithful|typo|broken\\s+statement|trivially\\s+false",
+      "flags": "i"
+    },
+    {
+      "category": "oom_or_memory",
+      "pattern": "\\boom\\b|memory|ram|rss|excessive\\s+memory|heartbeat|timeout|whnf|blowup",
+      "flags": "i"
+    },
+    {
+      "category": "size_or_cert_budget",
+      "pattern": "\\bkib\\b|512|1850|too\\s+large|table|certificate|exponential|combinatorial",
+      "flags": "i"
+    },
+    {
+      "category": "sorryAx_or_tainted",
+      "pattern": "sorryax|tainted|\\baxiom\\b",
+      "flags": "i"
+    },
+    {
+      "category": "reported_elsewhere",
+      "pattern": "reported|flagged|refuted",
+      "flags": "i"
+    },
+    {
+      "category": "unregistered_4th",
+      "pattern": "unregistered|4th\\+",
+      "flags": "i"
+    },
+    {
+      "category": "rate_limit_429",
+      "pattern": "\\b429\\b|too\\s+many\\s+requests|rate[\\s_-]*limit",
+      "flags": "i"
+    }
+  ],
+  "python_scratch_patterns": [
+    {
+      "category": "lean_code_generator",
+      "pattern": "def\\s+(?:gen|emit|build|write)\\w*lean|proofs/|reductions/",
+      "flags": "i"
+    },
+    {
+      "category": "sat_solver_bridge",
+      "pattern": "\\b(?:z3|pysat|cadical|kissat|glucose|minisat|dimacs|cnf)\\b",
+      "flags": "i"
+    },
+    {
+      "category": "ilp_cp_solver",
+      "pattern": "\\b(?:ortools|pulp|cvxpy|milp|cp_model)\\b",
+      "flags": "i"
+    },
+    {
+      "category": "symbolic_cas",
+      "pattern": "\\b(?:sympy|mpmath|gmpy2|flint)\\b",
+      "flags": "i"
+    },
+    {
+      "category": "graph_engine",
+      "pattern": "\\b(?:networkx|igraph)\\b",
+      "flags": "i"
+    }
+  ],
+  "lean_scratch_patterns": [
+    {
+      "category": "plift_decide_chunking",
+      "pattern": "\\bPLift\\b",
+      "flags": ""
+    },
+    {
+      "category": "opaque_classical_choose",
+      "pattern": "\\bClassical\\.choose\\b|\\bopaque\\s+",
+      "flags": ""
+    },
+    {
+      "category": "decide_kernel_cert",
+      "pattern": "decide\\s+\\+kernel",
+      "flags": ""
+    },
+    {
+      "category": "bv_decide_tactic",
+      "pattern": "\\bbv_decide\\b",
+      "flags": ""
+    },
+    {
+      "category": "grind_tactic",
+      "pattern": "\\bgrind\\b",
+      "flags": ""
+    },
+    {
+      "category": "sat_rup_lrat_checker",
+      "pattern": "\\b(?:rup|lrat|filterMask|OTree)\\b",
+      "flags": "i"
+    }
+  ]
+}

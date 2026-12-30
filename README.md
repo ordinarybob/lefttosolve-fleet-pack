@@ -1,4 +1,4 @@
-# LeftToSolve Fleet Knowledge Pack
+# LeftToSolve Fleet Cargo Pack
 
 Data-only community optimization pack for [LeftToSolve Fleet](https://github.com/ordinarybob/lefttosolve-fleet).
 

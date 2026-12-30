@@ -344,7 +344,7 @@ jobs:
                   "### Automated Security Gate: Passed\n\n"
                   "Privacy, secret, Unicode, prompt-injection, URL allowlist, and Lean soundness checks passed.\n\n"
                   f"{json_note}\n\n"
-                  "_Next step: manual maintainer review before consolidating into the Knowledge Pack. Nothing is auto-merged._\n"
+                  "_Next step: manual maintainer review before consolidating into the Cargo Pack. Nothing is auto-merged._\n"
               )
 
           if repo and num:

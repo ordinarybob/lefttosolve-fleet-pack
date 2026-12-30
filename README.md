@@ -16,9 +16,9 @@ Contains **zero executable code** — strictly Markdown and JSON (plus GitHub Ac
 
 Because AI solvers read Markdown knowledge files and prompts directly, **every optimization submission is treated as untrusted input until reviewed**:
 
-1. **Client-side (`Harvest Optimizations` modal in LeftToSolve Fleet):** Local read-only scan → user selection and editing (**Litigate**) → automatic path, host, IP, email, token, and Unicode scrubbing (**Sanitize**) → full payload preview (**Review**) → explicit click to upload (**Upload**). Nothing leaves a user's machine silently.
+1. **Client-side (`Deliver Munitions` modal in LeftToSolve Fleet):** Local read-only scan → user selection and editing (**Litigate**) → automatic path, host, IP, email, token, and Unicode scrubbing (**Sanitize**) → full payload preview (**Review**) → explicit click to upload (**Upload**). Nothing leaves a user's machine silently.
 2. **Automated CI Gate (`.github/workflows/security-gate.yml`):**
    - Blocks any symlink or non-data file outside `.md`, `.json`, `LICENSE`, `.gitignore`, and `.github/**/*.yml`.
    - Verifies JSON validity and `manifest.json` SHA-256 digests on every push and pull request.
-   - Scans commits, PRs, and `optimization-harvest` issues for privacy leaks, secrets, hidden Unicode/bidi control characters, prompt-injection overrides, dangerous shell/credential commands, untrusted external URLs, and unguarded banned Lean shortcuts.
+   - Scans commits, PRs, and `deliver-munitions` issues for privacy leaks, secrets, hidden Unicode/bidi control characters, prompt-injection overrides, dangerous shell/credential commands, untrusted external URLs, and unguarded banned Lean shortcuts.
 3. **Maintainer Review Before Consolidation:** Community submissions land as labeled intake issues (`needs-security-review` or `security-flagged`) and are **never** auto-merged or auto-applied.

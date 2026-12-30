@@ -1,6 +1,6 @@
-name: Optimization Harvest Submission
+name: Deliver Munitions
 description: Submit sanitized, non-executable Lean 4 patterns, SOP guardrails, failure rules, or prompt refinements.
-labels: ["optimization-harvest"]
+labels: ["deliver-munitions"]
 body:
   - type: markdown
     attributes:
@@ -38,7 +38,7 @@ body:
     id: bundle
     attributes:
       label: Sanitized Markdown / JSON Bundle
-      description: Paste the sanitized bundle from LeftToSolve Fleet's Harvest Optimizations modal (or draft directly here).
+      description: Paste the sanitized bundle from LeftToSolve Fleet's Deliver Munitions modal (or draft directly here).
       render: markdown
     validations:
       required: true

@@ -1,6 +1,6 @@
-# Optimization Harvest Intake
+# Deliver Munitions Intake
 
-Community submissions arrive via GitHub Issues labeled `optimization-harvest` (created from the in-app **Harvest Optimizations** modal in LeftToSolve Fleet or the structured issue form).
+Community submissions arrive via GitHub Issues labeled `deliver-munitions` (created from the in-app **Deliver Munitions** modal in LeftToSolve Fleet or the structured issue form).
 
 ## Review Lifecycle
 

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "pack_version": "0.1.0",
-  "min_fleet_version": "0.4.5",
+  "min_fleet_version": "0.4.4",
   "repo": "ordinarybob/lefttosolve-fleet-pack",
   "updated_utc": "2026-12-30T18:13:31Z",
   "files": [

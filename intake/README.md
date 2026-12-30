@@ -1,6 +1,6 @@
-# Deliver Munitions Intake
+# Deliver Cargo Intake
 
-Community submissions arrive via GitHub Issues labeled `deliver-munitions` (created from the in-app **Deliver Munitions** modal in LeftToSolve Fleet or the structured issue form).
+Community submissions arrive via GitHub Issues labeled `deliver-cargo` (created from the in-app **Deliver Cargo** modal in LeftToSolve Fleet or the structured issue form).
 
 ## Review Lifecycle
 

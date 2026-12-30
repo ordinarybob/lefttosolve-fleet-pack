@@ -191,7 +191,7 @@ jobs:
           PY
 
   issue-intake-gate:
-    if: github.event_name == 'issues' && contains(github.event.issue.labels.*.name, 'deliver-munitions')
+    if: github.event_name == 'issues' && contains(github.event.issue.labels.*.name, 'deliver-cargo')
     runs-on: ubuntu-latest
     permissions:
       issues: write
@@ -201,7 +201,7 @@ jobs:
       ISSUE_TITLE: ${{ github.event.issue.title }}
       ISSUE_BODY: ${{ github.event.issue.body }}
     steps:
-      - name: Screen deliver-munitions issue for privacy & prompt safety
+      - name: Screen deliver-cargo issue for privacy & prompt safety
         run: |
           python3 - <<'PY'
           import json, os, re, subprocess

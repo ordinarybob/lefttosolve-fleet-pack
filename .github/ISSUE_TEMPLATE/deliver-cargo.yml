@@ -1,6 +1,6 @@
-name: Deliver Munitions
+name: Deliver Cargo
 description: Submit sanitized, non-executable Lean 4 patterns, SOP guardrails, failure rules, or prompt refinements.
-labels: ["deliver-munitions"]
+labels: ["deliver-cargo"]
 body:
   - type: markdown
     attributes:
@@ -38,7 +38,7 @@ body:
     id: bundle
     attributes:
       label: Sanitized Markdown / JSON Bundle
-      description: Paste the sanitized bundle from LeftToSolve Fleet's Deliver Munitions modal (or draft directly here).
+      description: Paste the sanitized bundle from LeftToSolve Fleet's Deliver Cargo modal (or draft directly here).
       render: markdown
     validations:
       required: true

@@ -1,0 +1,765 @@
+name: Lean Pattern Check
+
+on:
+  issues:
+    types: [opened, edited, labeled]
+  pull_request:
+    paths:
+      - "**/*.md"
+
+permissions: {}
+
+jobs:
+  compile-snippets:
+    if: github.event_name == 'pull_request' || (github.event_name == 'issues' && contains(github.event.issue.labels.*.name, 'deliver-cargo'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions: {}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify Lean 4 snippets in isolated Docker sandbox (zero tokens)
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          ISSUE_BODY: ${{ github.event.issue.body }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PACK_LEAN_DOCKER_IMAGE: ${{ vars.PACK_LEAN_DOCKER_IMAGE }}
+          RESULT_PATH: ${{ runner.temp }}/lean-check-result.json
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import secrets
+          import shutil
+          import subprocess
+          import sys
+          import tempfile
+          import time
+          from pathlib import Path
+
+          MAX_SNIPPET_BYTES = 262144
+          MAX_SNIPPETS = 50
+          SNIPPET_TIMEOUT_S = 90
+          PINNED_IMAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/:+-]*@sha256:[0-9a-f]{64}$")
+          BASE_REF_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$")
+          BLOCKED_KEYWORDS = {
+              "run_tac",
+              "run_cmd",
+              "elab",
+              "elab_rules",
+              "macro",
+              "macro_rules",
+              "syntax",
+              "declare_syntax_cat",
+              "initialize",
+              "builtin_initialize",
+              "axiom",
+              "unsafe",
+              "native_decide",
+              "sorryAx",
+              "ofReduceBool",
+              "trustCompiler",
+              "skipKernelTC",
+              "byAsSorry",
+              "implemented_by",
+          }
+          BLOCKED_ATTR_NAMES = {"extern", "implemented_by", "macro", "elab"}
+          BLOCKED_HASH_CMDS = {"eval", "reduce", "exit"}
+          BLOCKED_DOTTED = {
+              ("Lean", ".", "ofReduceBool"),
+              ("Lean", ".", "trustCompiler"),
+              ("debug", ".", "skipKernelTC"),
+              ("debug", ".", "byAsSorry"),
+          }
+          IDENT_START = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_")
+          IDENT_CONT = IDENT_START | set("0123456789'")
+          HEX_CHARS = set("0123456789abcdefABCDEF")
+
+          def iter_fenced_blocks(text: str) -> list[tuple[str, str]]:
+              blocks: list[tuple[str, str]] = []
+              normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+              in_fence = False
+              fence_char = ""
+              fence_len = 0
+              info_lang = ""
+              buf: list[str] = []
+              for raw in normalized.split("\n"):
+                  stripped_lead = raw.lstrip(" ")
+                  leading_spaces = len(raw) - len(stripped_lead)
+                  if not in_fence:
+                      if leading_spaces <= 3 and stripped_lead and stripped_lead[0] in ("`", "~"):
+                          ch = stripped_lead[0]
+                          n = len(stripped_lead) - len(stripped_lead.lstrip(ch))
+                          if n >= 3:
+                              info = stripped_lead[n:].strip()
+                              if ch == "`" and "`" in info:
+                                  continue
+                              info_lang = info.split()[0].lower() if info else ""
+                              in_fence = True
+                              fence_char = ch
+                              fence_len = n
+                              buf = []
+                  else:
+                      if leading_spaces <= 3 and stripped_lead and stripped_lead[0] == fence_char:
+                          n = len(stripped_lead) - len(stripped_lead.lstrip(fence_char))
+                          if n >= fence_len and stripped_lead[n:].strip() == "":
+                              blocks.append((info_lang, "\n".join(buf)))
+                              in_fence = False
+                              fence_char = ""
+                              fence_len = 0
+                              info_lang = ""
+                              buf = []
+                              continue
+                      buf.append(raw)
+              return blocks
+
+          def extract_changed_markdown_on_pr(base_ref: str) -> list[str]:
+              root = Path(".").resolve()
+              candidates: list[str] = []
+              diff_cmds: list[list[str]] = []
+              if base_ref and BASE_REF_RE.match(base_ref) and ".." not in base_ref:
+                  diff_cmds.append(["git", "diff", "--name-only", "--diff-filter=AM", f"origin/{base_ref}...HEAD", "--", "*.md"])
+              diff_cmds.append(["git", "diff", "--name-only", "--diff-filter=AM", "HEAD^1...HEAD", "--", "*.md"])
+              for cmd in diff_cmds:
+                  proc = subprocess.run(cmd, capture_output=True, text=True)
+                  if proc.returncode == 0:
+                      candidates = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+                      break
+              if not candidates:
+                  default_md = root / "knowledge" / "LEAN4_PATTERNS.md"
+                  if default_md.is_file() and not default_md.is_symlink():
+                      return [default_md.read_text(encoding="utf-8", errors="replace")]
+                  return []
+              texts: list[str] = []
+              for rel in sorted(set(candidates)):
+                  fp = (root / rel).resolve()
+                  if fp.is_symlink() or not fp.is_file() or root not in fp.parents:
+                      continue
+                  if fp.suffix.lower() != ".md":
+                      continue
+                  texts.append(fp.read_text(encoding="utf-8", errors="replace"))
+              return texts
+
+          def _is_ident_prev_char(ch: str) -> bool:
+              return ch in IDENT_CONT or ch == "»"
+
+          def tokenize_lean(src: str) -> tuple[list[tuple[str, str, int, int]], str | None]:
+              tokens: list[tuple[str, str, int, int]] = []
+              n = len(src)
+              i = 0
+              line_start = True
+              while i < n:
+                  ch = src[i]
+                  if ch in " \t\r":
+                      i += 1
+                      continue
+                  if ch == "\n":
+                      i += 1
+                      line_start = True
+                      continue
+                  # Line comment
+                  if ch == "-" and i + 1 < n and src[i + 1] == "-":
+                      i += 2
+                      while i < n and src[i] != "\n":
+                          i += 1
+                      continue
+                  # Nested block comment /- ... -/
+                  if ch == "/" and i + 1 < n and src[i + 1] == "-":
+                      i += 2
+                      depth = 1
+                      while i < n and depth > 0:
+                          if src[i] == "/" and i + 1 < n and src[i + 1] == "-":
+                              depth += 1
+                              i += 2
+                          elif src[i] == "-" and i + 1 < n and src[i + 1] == "/":
+                              depth -= 1
+                              i += 2
+                          else:
+                              if src[i] == "\n":
+                                  line_start = True
+                              i += 1
+                      if depth != 0:
+                          return [], "unclosed_literal_or_comment"
+                      continue
+                  # Raw string literal r#"..."# (with >= 0 hashes)
+                  if ch == "r" and (i == 0 or not _is_ident_prev_char(src[i - 1])):
+                      j = i + 1
+                      while j < n and src[j] == "#":
+                          j += 1
+                      if j < n and src[j] == '"' and j > i + 1:
+                          hashes = j - (i + 1)
+                          end_delim = '"' + ("#" * hashes)
+                          close_pos = src.find(end_delim, j + 1)
+                          if close_pos == -1:
+                              return [], "unclosed_literal_or_comment"
+                          end = close_pos + len(end_delim)
+                          tokens.append(("str", "<STR>", i, end))
+                          line_start = False
+                          i = end
+                          continue
+                  # Double-quoted string literal
+                  if ch == '"':
+                      start = i
+                      i += 1
+                      closed = False
+                      while i < n:
+                          c = src[i]
+                          if c == "\\":
+                              i += 2
+                              continue
+                          if c == '"':
+                              i += 1
+                              closed = True
+                              break
+                          i += 1
+                      if not closed:
+                          return [], "unclosed_literal_or_comment"
+                      tokens.append(("str", "<STR>", start, i))
+                      line_start = False
+                      continue
+                  # Char literal (handles '"', '\'', '\\', '\uXXXX', '\u{...}', etc.)
+                  if ch == "'" and (i == 0 or not _is_ident_prev_char(src[i - 1])):
+                      start = i
+                      j = i + 1
+                      if j < n and src[j] == "\\":
+                          j += 1
+                          if j < n:
+                              esc = src[j]
+                              if esc == "x":
+                                  j += 1
+                                  if j + 2 <= n and all(c in HEX_CHARS for c in src[j:j + 2]):
+                                      j += 2
+                                  else:
+                                      return [], "unclosed_literal_or_comment"
+                              elif esc == "u":
+                                  j += 1
+                                  if j < n and src[j] == "{":
+                                      j += 1
+                                      h_start = j
+                                      while j < n and src[j] in HEX_CHARS:
+                                          j += 1
+                                      if j == h_start or j >= n or src[j] != "}":
+                                          return [], "unclosed_literal_or_comment"
+                                      j += 1
+                                  elif j + 4 <= n and all(c in HEX_CHARS for c in src[j:j + 4]):
+                                      j += 4
+                                  else:
+                                      return [], "unclosed_literal_or_comment"
+                              else:
+                                  j += 1
+                          if j < n and src[j] == "'":
+                              tokens.append(("char", "<CHR>", start, j + 1))
+                              line_start = False
+                              i = j + 1
+                              continue
+                          return [], "unclosed_literal_or_comment"
+                      if j + 1 < n and src[j] != "'" and src[j] != "\n" and src[j + 1] == "'":
+                          tokens.append(("char", "<CHR>", start, j + 2))
+                          line_start = False
+                          i = j + 2
+                          continue
+                  # French-quoted identifier «...»
+                  if ch == "«":
+                      start = i
+                      close_pos = src.find("»", i + 1)
+                      if close_pos == -1:
+                          return [], "unclosed_literal_or_comment"
+                      inner = src[i + 1:close_pos]
+                      kind = "ident_bol" if line_start else "ident"
+                      tokens.append((kind, inner, start, close_pos + 1))
+                      line_start = False
+                      i = close_pos + 1
+                      continue
+                  # Regular identifier / keyword
+                  if ch in IDENT_START:
+                      start = i
+                      i += 1
+                      while i < n and src[i] in IDENT_CONT:
+                          i += 1
+                      word = src[start:i]
+                      kind = "ident_bol" if line_start else "ident"
+                      tokens.append((kind, word, start, i))
+                      line_start = False
+                      continue
+                  # Punctuation / single symbol
+                  tokens.append(("sym", ch, i, i + 1))
+                  line_start = False
+                  i += 1
+              return tokens, None
+
+          def check_lean_tokens(tokens: list[tuple[str, str, int, int]]) -> str | None:
+              m = len(tokens)
+              i = 0
+              while i < m:
+                  kind, val, _, _ = tokens[i]
+                  if kind in ("ident", "ident_bol"):
+                      if val in BLOCKED_KEYWORDS:
+                          return "banned_syntax"
+                      if val == "IO" and i + 1 < m and tokens[i + 1][1] == ".":
+                          return "banned_syntax"
+                      if val == "open" and i + 1 < m and tokens[i + 1][1] == "IO":
+                          return "banned_syntax"
+                  if kind == "sym" and val == "#" and i + 1 < m and tokens[i + 1][1] in BLOCKED_HASH_CMDS:
+                      return "banned_syntax"
+                  if i + 2 < m and (val, tokens[i + 1][1], tokens[i + 2][1]) in BLOCKED_DOTTED:
+                      return "banned_syntax"
+                  if kind == "sym" and val == "@" and i + 1 < m and tokens[i + 1][1] == "[":
+                      depth = 1
+                      j = i + 2
+                      while j < m and depth > 0:
+                          tk, tv, _, _ = tokens[j]
+                          if tk == "sym" and tv == "[":
+                              depth += 1
+                          elif tk == "sym" and tv == "]":
+                              depth -= 1
+                          elif tk in ("ident", "ident_bol") and tv in BLOCKED_ATTR_NAMES:
+                              return "banned_syntax"
+                          j += 1
+                      if depth != 0:
+                          return "banned_syntax"
+                  i += 1
+              return None
+
+          def rewrite_examples_for_axiom_check(src: str, tokens: list[tuple[str, str, int, int]]) -> str:
+              replacements: list[tuple[int, int, str]] = []
+              ex_idx = 0
+              for kind, val, start, end in tokens:
+                  if kind == "ident_bol" and val == "example":
+                      ex_idx += 1
+                      replacements.append((start, end, f"private noncomputable def __pack_example_{ex_idx}__"))
+              if not replacements:
+                  return src
+              out = []
+              pos = 0
+              for start, end, rep in replacements:
+                  out.append(src[pos:start])
+                  out.append(rep)
+                  pos = end
+              out.append(src[pos:])
+              return "".join(out)
+
+          def build_axiom_check_source(code: str, tokens: list[tuple[str, str, int, int]], nonce: str) -> str:
+              rewritten = rewrite_examples_for_axiom_check(code.rstrip(), tokens)
+              sentinel = f"__PACK_AXIOM_OK_{nonce}__"
+              footer = (
+                  "\n\nopen _root_.Lean _root_.Lean.Elab _root_.Lean.Elab.Command in\n"
+                  "run_cmd do\n"
+                  "  let env ← _root_.Lean.getEnv\n"
+                  "  let allowed : _root_.List _root_.Lean.Name := [\n"
+                  '    _root_.Lean.Name.mkStr1 "propext",\n'
+                  '    _root_.Lean.Name.mkStr2 "Classical" "choice",\n'
+                  '    _root_.Lean.Name.mkStr2 "Quot" "sound"\n'
+                  "  ]\n"
+                  "  for (declName, _) in env.constants.map₂.toList do\n"
+                  "    let axs ← _root_.Lean.Elab.Command.liftCoreM (_root_.Lean.collectAxioms declName)\n"
+                  "    for ax in axs do\n"
+                  "      if !allowed.contains ax then\n"
+                  "        throwError \"disallowed axiom\"\n"
+                  f'  _root_.IO.println "{sentinel}"\n'
+              )
+              return "import Lean\n" + rewritten + footer
+
+          def prepare_docker_image(raw_image: str) -> tuple[str | None, bool]:
+              image = raw_image.strip()
+              if not image:
+                  return None, False
+              if not PINNED_IMAGE_RE.match(image):
+                  return None, True
+              if not shutil.which("docker"):
+                  return None, True
+              probe = subprocess.run(["docker", "info"], capture_output=True)
+              if probe.returncode != 0:
+                  return None, True
+              inspect = subprocess.run(["docker", "image", "inspect", image], capture_output=True)
+              if inspect.returncode != 0:
+                  pull = subprocess.run(["docker", "pull", "--quiet", image], capture_output=True)
+                  if pull.returncode != 0:
+                      return None, True
+                  if subprocess.run(["docker", "image", "inspect", image], capture_output=True).returncode != 0:
+                      return None, True
+              return image, False
+
+          def run_lean_in_docker(snippet_dir: Path, filename: str, docker_image: str) -> tuple[int, str, str]:
+              cname = f"lean-check-{secrets.token_hex(8)}"
+              cmd = [
+                  "docker", "run",
+                  "--rm",
+                  "--pull=never",
+                  "--name", cname,
+                  "--network=none",
+                  "--cap-drop=ALL",
+                  "--security-opt=no-new-privileges",
+                  "--read-only",
+                  "--tmpfs", "/tmp:rw,noexec,nosuid,size=256m",
+                  "--pids-limit=64",
+                  "--memory=1g",
+                  "--cpus=2",
+                  "--user", "65534:65534",
+                  "-v", f"{snippet_dir}:/work:ro",
+                  "-w", "/work",
+                  "-e", "HOME=/tmp",
+                  "-e", "TMPDIR=/tmp",
+                  "-e", "XDG_CACHE_HOME=/tmp",
+                  docker_image,
+                  "lean", f"/work/{filename}",
+              ]
+              try:
+                  proc = subprocess.run(
+                      cmd,
+                      env={"PATH": "/usr/local/bin:/usr/bin:/bin"},
+                      capture_output=True,
+                      text=True,
+                      timeout=SNIPPET_TIMEOUT_S,
+                  )
+                  return proc.returncode, proc.stdout, proc.stderr
+              except subprocess.TimeoutExpired:
+                  subprocess.run(
+                      ["docker", "rm", "-f", cname],
+                      env={"PATH": "/usr/local/bin:/usr/bin:/bin"},
+                      capture_output=True,
+                  )
+                  raise
+
+          def verify_snippet(idx: int, code: str, docker_image: str | None) -> dict:
+              start = time.monotonic()
+              if len(code.encode("utf-8", errors="replace")) > MAX_SNIPPET_BYTES:
+                  return {
+                      "index": idx,
+                      "status": "fail",
+                      "elapsed_sec": round(time.monotonic() - start, 2),
+                      "reason_code": "snippet_too_large",
+                  }
+              tokens, lex_err = tokenize_lean(code)
+              if lex_err is not None:
+                  return {
+                      "index": idx,
+                      "status": "fail",
+                      "elapsed_sec": round(time.monotonic() - start, 2),
+                      "reason_code": lex_err,
+                  }
+              tok_err = check_lean_tokens(tokens)
+              if tok_err is not None:
+                  return {
+                      "index": idx,
+                      "status": "fail",
+                      "elapsed_sec": round(time.monotonic() - start, 2),
+                      "reason_code": tok_err,
+                  }
+              if docker_image is None:
+                  return {
+                      "index": idx,
+                      "status": "skip",
+                      "elapsed_sec": round(time.monotonic() - start, 2),
+                      "reason_code": "docker_sandbox_unavailable",
+                  }
+
+              with tempfile.TemporaryDirectory(prefix="lean_check_") as td:
+                  work_dir = Path(td)
+                  os.chmod(work_dir, 0o755)
+                  src_file = work_dir / "Snippet.lean"
+                  src_file.write_text(code.rstrip() + "\n", encoding="utf-8")
+                  os.chmod(src_file, 0o644)
+                  try:
+                      rc, out, err = run_lean_in_docker(work_dir, "Snippet.lean", docker_image)
+                  except subprocess.TimeoutExpired:
+                      return {
+                          "index": idx,
+                          "status": "fail",
+                          "elapsed_sec": round(time.monotonic() - start, 2),
+                          "reason_code": "timeout",
+                      }
+
+                  combined = f"{out}\n{err}"
+                  if rc != 0:
+                      return {
+                          "index": idx,
+                          "status": "fail",
+                          "elapsed_sec": round(time.monotonic() - start, 2),
+                          "reason_code": "compile_error",
+                      }
+                  if "declaration uses 'sorry'" in combined:
+                      return {
+                          "index": idx,
+                          "status": "fail",
+                          "elapsed_sec": round(time.monotonic() - start, 2),
+                          "reason_code": "uses_sorry",
+                      }
+
+                  nonce = secrets.token_hex(16)
+                  sentinel = f"__PACK_AXIOM_OK_{nonce}__"
+                  ax_file = work_dir / "CheckAxioms.lean"
+                  ax_src = build_axiom_check_source(code, tokens, nonce)
+                  ax_file.write_text(ax_src, encoding="utf-8")
+                  os.chmod(ax_file, 0o644)
+                  try:
+                      ax_rc, ax_out, ax_err = run_lean_in_docker(work_dir, "CheckAxioms.lean", docker_image)
+                  except subprocess.TimeoutExpired:
+                      return {
+                          "index": idx,
+                          "status": "fail",
+                          "elapsed_sec": round(time.monotonic() - start, 2),
+                          "reason_code": "axiom_check_timeout",
+                      }
+                  ax_combined = f"{ax_out}\n{ax_err}"
+                  if "declaration uses 'sorry'" in ax_combined:
+                      return {
+                          "index": idx,
+                          "status": "fail",
+                          "elapsed_sec": round(time.monotonic() - start, 2),
+                          "reason_code": "uses_sorry",
+                      }
+                  if "disallowed axiom" in ax_combined:
+                      return {
+                          "index": idx,
+                          "status": "fail",
+                          "elapsed_sec": round(time.monotonic() - start, 2),
+                          "reason_code": "disallowed_axiom",
+                      }
+                  if ax_rc != 0 or sentinel not in ax_out:
+                      return {
+                          "index": idx,
+                          "status": "fail",
+                          "elapsed_sec": round(time.monotonic() - start, 2),
+                          "reason_code": "axiom_check_error",
+                      }
+                  return {
+                      "index": idx,
+                      "status": "pass",
+                      "elapsed_sec": round(time.monotonic() - start, 2),
+                      "reason_code": "ok",
+                  }
+
+          def write_result(path: Path, payload: dict) -> None:
+              path.parent.mkdir(parents=True, exist_ok=True)
+              path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+          event_name = os.environ.get("EVENT_NAME", "")
+          pr_base_ref = os.environ.get("PR_BASE_REF", "")
+          result_path = Path(os.environ.get("RESULT_PATH", "lean-check-result.json"))
+          raw_image = os.environ.get("PACK_LEAN_DOCKER_IMAGE", "")
+
+          if event_name == "pull_request":
+              md_docs = extract_changed_markdown_on_pr(pr_base_ref)
+          else:
+              md_docs = [os.environ.get("ISSUE_BODY", "")]
+
+          snippets: list[str] = []
+          for doc in md_docs:
+              for lang, code in iter_fenced_blocks(doc or ""):
+                  if lang in {"lean", "lean4"}:
+                      snippets.append(code)
+
+          if not snippets:
+              write_result(
+                  result_path,
+                  {
+                      "ok": True,
+                      "mode": "no_snippets",
+                      "blocks": [
+                          {
+                              "index": 0,
+                              "status": "skip",
+                              "elapsed_sec": 0.0,
+                              "reason_code": "no_snippets",
+                          }
+                      ],
+                  },
+              )
+              print("No fenced lean code blocks found.")
+              sys.exit(0)
+
+          if len(snippets) > MAX_SNIPPETS:
+              write_result(
+                  result_path,
+                  {
+                      "ok": False,
+                      "mode": "docker_sandbox_unavailable",
+                      "blocks": [
+                          {
+                              "index": 0,
+                              "status": "fail",
+                              "elapsed_sec": 0.0,
+                              "reason_code": "too_many_snippets",
+                          }
+                      ],
+                  },
+              )
+              print("Too many Lean snippets in submission.")
+              sys.exit(1)
+
+          docker_image, misconfigured_or_failed = prepare_docker_image(raw_image)
+          mode = "docker" if docker_image is not None else "docker_sandbox_unavailable"
+          blocks = [verify_snippet(i, snip, docker_image) for i, snip in enumerate(snippets, 1)]
+          has_failures = any(b["status"] == "fail" for b in blocks)
+          ok = (not has_failures) and (not misconfigured_or_failed)
+          write_result(result_path, {"ok": ok, "mode": mode, "blocks": blocks})
+          print(f"Completed Lean pattern check: mode={mode}, ok={ok}, blocks={len(blocks)}.")
+          if not ok:
+              sys.exit(1)
+          PY
+
+      - name: Upload sanitized check result artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: lean-pattern-check-result
+          path: ${{ runner.temp }}/lean-check-result.json
+          retention-days: 7
+          if-no-files-found: ignore
+
+  post-result:
+    needs: compile-snippets
+    if: always() && needs.compile-snippets.result != 'skipped' && github.event_name == 'issues' && contains(github.event.issue.labels.*.name, 'deliver-cargo')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download sanitized check result artifact
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: lean-pattern-check-result
+          path: ${{ runner.temp }}/lean-check-artifact
+
+      - name: Validate artifact and post sanitized issue comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ARTIFACT_FILE: ${{ runner.temp }}/lean-check-artifact/lean-check-result.json
+        run: |
+          python3 - <<'PY'
+          import json
+          import math
+          import os
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          ALLOWED_MODES = {"docker", "docker_sandbox_unavailable", "no_snippets"}
+          ALLOWED_STATUSES = {"pass", "fail", "skip"}
+          REASON_MESSAGES = {
+              "ok": "Compiled and passed environment axiom check.",
+              "no_snippets": "No fenced Lean code blocks found.",
+              "docker_sandbox_unavailable": "Skipped: pinned Docker sandbox unavailable.",
+              "snippet_too_large": "Rejected: snippet exceeded 256 KiB cap.",
+              "banned_syntax": "Rejected: blocked Lean command, tactic, or modifier.",
+              "unclosed_literal_or_comment": "Rejected: unclosed string, char, identifier, or block comment.",
+              "compile_error": "Lean compilation failed inside sandbox.",
+              "timeout": "Lean compilation timed out.",
+              "uses_sorry": "Rejected: declaration uses sorry.",
+              "disallowed_axiom": "Rejected: disallowed axiom detected.",
+              "axiom_check_error": "Environment axiom verification failed.",
+              "axiom_check_timeout": "Environment axiom verification timed out.",
+              "too_many_snippets": "Rejected: exceeded maximum snippet count.",
+          }
+
+          def reject_json_constant(token: str) -> None:
+              raise ValueError(f"Disallowed JSON constant: {token}")
+
+          def validate_artifact(raw_text: str) -> dict:
+              data = json.loads(raw_text, parse_constant=reject_json_constant)
+              if not isinstance(data, dict) or set(data.keys()) != {"ok", "mode", "blocks"}:
+                  raise ValueError("Invalid top-level keys")
+              if not isinstance(data["ok"], bool):
+                  raise ValueError("Invalid ok flag")
+              if not isinstance(data["mode"], str) or data["mode"] not in ALLOWED_MODES:
+                  raise ValueError("Invalid mode")
+              blocks = data["blocks"]
+              if not isinstance(blocks, list) or len(blocks) > 200:
+                  raise ValueError("Invalid blocks list")
+              clean_blocks = []
+              for b in blocks:
+                  if not isinstance(b, dict) or set(b.keys()) != {"index", "status", "elapsed_sec", "reason_code"}:
+                      raise ValueError("Invalid block keys")
+                  idx = b["index"]
+                  status = b["status"]
+                  elapsed = b["elapsed_sec"]
+                  code = b["reason_code"]
+                  if isinstance(idx, bool) or not isinstance(idx, int) or idx < 0 or idx > 10000:
+                      raise ValueError("Invalid block index")
+                  if not isinstance(status, str) or status not in ALLOWED_STATUSES:
+                      raise ValueError("Invalid block status")
+                  if isinstance(elapsed, bool) or not isinstance(elapsed, (int, float)) or not math.isfinite(elapsed) or elapsed < 0 or elapsed > 86400:
+                      raise ValueError("Invalid elapsed_sec")
+                  if not isinstance(code, str) or code not in REASON_MESSAGES:
+                      raise ValueError("Invalid reason_code")
+                  clean_blocks.append(
+                      {
+                          "index": idx,
+                          "status": status,
+                          "elapsed_sec": round(float(elapsed), 2),
+                          "reason_code": code,
+                      }
+                  )
+              return {"ok": data["ok"], "mode": data["mode"], "blocks": clean_blocks}
+
+          repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+          issue_num = os.environ.get("ISSUE_NUMBER", "").strip()
+          artifact_file = Path(os.environ.get("ARTIFACT_FILE", ""))
+
+          if not repo or not issue_num.isdigit():
+              print("Missing or invalid repository/issue number.", file=sys.stderr)
+              sys.exit(1)
+
+          if not artifact_file.is_file():
+              comment = (
+                  "### Lean 4 Pattern Check: Failed\n\n"
+                  "No valid sanitized check artifact was produced (`compile-snippets` did not complete cleanly).\n"
+              )
+          else:
+              try:
+                  result = validate_artifact(artifact_file.read_text(encoding="utf-8"))
+              except Exception:
+                  comment = (
+                      "### Lean 4 Pattern Check: Failed\n\n"
+                      "Check artifact failed strict schema validation; raw output was discarded.\n"
+                  )
+              else:
+                  mode = result["mode"]
+                  blocks = result["blocks"]
+                  if mode == "no_snippets":
+                      comment = (
+                          "### Lean 4 Pattern Check: Skipped\n\n"
+                          "No fenced ```` ```lean ```` code blocks were found to verify.\n"
+                      )
+                  else:
+                      if not result["ok"]:
+                          header = "Failed"
+                      elif any(b["status"] == "skip" for b in blocks):
+                          header = "Skipped"
+                      else:
+                          header = "Passed"
+                      total_s = round(sum(b["elapsed_sec"] for b in blocks), 2)
+                      rows = "\n".join(
+                          f"| #{b['index']} | {b['status'].upper()} | {b['elapsed_sec']}s | `{b['reason_code']}` — {REASON_MESSAGES[b['reason_code']]} |"
+                          for b in blocks
+                      )
+                      comment = (
+                          f"### Lean 4 Pattern Check: {header}\n\n"
+                          f"Mode: `{mode}` ({len(blocks)} block(s), {total_s}s total). Raw compiler output is intentionally withheld.\n\n"
+                          "| Snippet | Status | Elapsed | Result |\n"
+                          "| :--- | :--- | :--- | :--- |\n"
+                          f"{rows}\n"
+                      )
+
+          subprocess.run(
+              ["gh", "issue", "comment", issue_num, "--repo", repo, "--body-file", "-"],
+              input=comment,
+              text=True,
+              check=True,
+          )
+          PY

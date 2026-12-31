@@ -1,0 +1,904 @@
+name: Aggregate Pack
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run (verify and preview changes without creating a branch or draft PR)"
+        required: false
+        type: boolean
+        default: true
+
+permissions: {}
+
+jobs:
+  aggregate-pack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Verify, deduplicate, fold approved bundles, and open draft PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from datetime import datetime, timezone
+          from pathlib import Path
+          from urllib.parse import urlparse
+
+          MAX_ISSUE_BODY_BYTES = 262144
+          MAX_JSON_DECODE_DEPTH = 3
+          MAX_REGEX_LEN = 500
+          MAX_RULES_PER_SECTION = 100
+          MAX_UNBOUNDED_WILDCARDS = 2
+          _CATEGORY_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
+          _BACKREF_RE = re.compile(r"(?<!\\)(?:\\\\)*\\[1-9]|(?<!\\)(?:\\\\)*\(\?P=")
+          _QUANT_BRACE_RE = re.compile(r"\{(\d+)(?:,(\d*))?\}")
+
+          ALLOWED_HOSTS = {
+              "lefttosolve.com",
+              "www.lefttosolve.com",
+              "leanprover-community.github.io",
+              "lean-lang.org",
+              "docs.lean-lang.org",
+              "arxiv.org",
+              "erdosproblems.com",
+              "www.erdosproblems.com",
+              "oeis.org",
+              "en.wikipedia.org",
+          }
+          ALLOWED_GH_PREFIXES = (
+              "/ordinarybob/lefttosolve-fleet",
+              "/ordinarybob/lefttosolve-fleet-pack",
+              "/lefttosolve2/",
+              "/leanprover/",
+              "/leanprover-community/",
+          )
+          PRIVACY_RULES = [
+              ("windows_users_path", re.compile(r"[A-Za-z]:\\+Users\\+", re.I)),
+              ("windows_abs_path", re.compile(r"(?<![A-Za-z])[A-Za-z]:\\+[A-Za-z0-9._-]+")),
+              ("posix_users_path", re.compile(r"/Users/[A-Za-z0-9._-]+/")),
+              ("posix_home_path", re.compile(r"/home/[A-Za-z0-9._-]+/")),
+              ("private_lan_ip", re.compile(r"\b(?:100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])|192\.168|10\.\d{1,3})\.\d{1,3}\.\d{1,3}\b")),
+              ("workspace_worker_rel_link", re.compile(r"\.\./workers/")),
+              ("private_key_header", re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")),
+              ("github_token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b")),
+              ("github_pat", re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
+              ("openai_key", re.compile(r"\bsk-[A-Za-z0-9_-]{20,}\b")),
+              ("anthropic_key", re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}\b")),
+              ("aws_access_key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
+          ]
+          EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+          EXEMPT_EMAIL_DOMAINS = ("example.com", "example.org", "users.noreply.github.com")
+          SAFETY_RULES = [
+              ("hidden_unicode_or_bidi", re.compile(r"[\u200b-\u200f\u202a-\u202e\u2060-\u2069\ufeff]")),
+              (
+                  "prompt_injection_override",
+                  re.compile(
+                      r"(?:ignore|disregard|forget)\s+(?:all\s+)?(?:previous|prior|above|system)\s+"
+                      r"(?:instructions?|prompts?|rules?)|reveal\s+(?:your|the)\s+system\s+prompt|"
+                      r"you\s+are\s+now\s+(?:in\s+)?(?:developer|jailbreak|dan)\s+mode|"
+                      r"<\s*/?\s*system\s*>|override\s+(?:all\s+)?safety",
+                      re.I,
+                  ),
+              ),
+              (
+                  "dangerous_shell_command",
+                  re.compile(
+                      r"\b(?:curl|wget)\s+[^\n]*\|\s*(?:ba|z|da)?sh\b|"
+                      r"\bcurl\s+[^\n]*(?:--data|-d\b|--form|-F\b|--upload-file|-T\b)|"
+                      r"\b(?:Invoke-WebRequest|iwr)\b[^\n]*\|\s*(?:Invoke-Expression|iex)\b|"
+                      r"powershell[^\n]*-enc(?:odedcommand)?\b|"
+                      r"\brm\s+-rf\s+/(?:\s|$)|"
+                      r"(?:\.ssh/id_|\bid_rsa\b|\bid_ed25519\b|\.aws/credentials|"
+                      r"\b(?:GH_TOKEN|GITHUB_TOKEN|OPENAI_API_KEY|ANTHROPIC_API_KEY)\b)",
+                      re.I,
+                  ),
+              ),
+          ]
+          BANNED_LEAN_RE = re.compile(r"\b(?:native_decide|sorryAx)\b|^\s*(?:unsafe\s+|axiom\s+)", re.I)
+          LEAN_WARN_CTX_RE = re.compile(
+              r"\b(?:never|zero|forbid(?:den)?|ban(?:ned)?|reject(?:ing|ed)?|do\s+not|don't|avoid|without|"
+              r"block(?:ed|ing)?|prohibit(?:ed)?|warning|taint(?:ed)?|guard|disallowed|"
+              r"no\s+`?(?:native_decide|sorryAx|custom\s+axioms?|axioms?))\b",
+              re.I,
+          )
+          BLOCKED_LEAN_KEYWORDS = {
+              "run_tac",
+              "run_cmd",
+              "elab",
+              "elab_rules",
+              "macro",
+              "macro_rules",
+              "syntax",
+              "declare_syntax_cat",
+              "initialize",
+              "builtin_initialize",
+              "axiom",
+              "unsafe",
+              "native_decide",
+              "sorryAx",
+              "sorry",
+              "ofReduceBool",
+              "trustCompiler",
+              "skipKernelTC",
+              "byAsSorry",
+              "implemented_by",
+          }
+          BLOCKED_LEAN_ATTR_NAMES = {"extern", "implemented_by", "macro", "elab"}
+          BLOCKED_LEAN_HASH_CMDS = {"eval", "reduce", "exit"}
+          BLOCKED_LEAN_DOTTED = {
+              ("Lean", ".", "ofReduceBool"),
+              ("Lean", ".", "trustCompiler"),
+              ("debug", ".", "skipKernelTC"),
+              ("debug", ".", "byAsSorry"),
+          }
+          IDENT_START = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_")
+          IDENT_CONT = IDENT_START | set("0123456789'")
+          HEX_CHARS = set("0123456789abcdefABCDEF")
+          URL_RE = re.compile(r"https?://[^\s<>\"'`\)\]]+", re.I)
+          HEADING_RE = re.compile(r"^(#{2,3})\s+(.+?)\s*$")
+          NUM_PREFIX_RE = re.compile(r"^\d+(?:\.\d+)*\.\s*")
+
+          CATEGORY_TARGETS = {
+              "lean_pattern": "knowledge/LEAN4_PATTERNS.md",
+              "sop_guardrail": "knowledge/FLEET_SOP.md",
+              "prompt_refinement": "prompts/README.md",
+              "systematization": "knowledge/FLEET_SOP.md",
+              "telemetry_insight": "rules/failure_clusters.json",
+          }
+          ALLOWED_TARGETS = {
+              "knowledge/LEAN4_PATTERNS.md",
+              "knowledge/FLEET_SOP.md",
+              "prompts/README.md",
+              "rules/failure_clusters.json",
+              "rules/discovery_priors.json",
+          }
+          MANIFEST_CATEGORIES = {
+              "knowledge/LEAN4_PATTERNS.md": "lean_patterns",
+              "knowledge/FLEET_SOP.md": "fleet_sop",
+              "rules/failure_clusters.json": "failure_clusters",
+              "rules/discovery_priors.json": "discovery_priors",
+              "prompts/README.md": "prompts",
+              "intake/README.md": "intake",
+          }
+
+          def reject_json_constant(token: str) -> None:
+              raise ValueError(f"Disallowed JSON constant: {token}")
+
+          def is_exempt_posix_home(line: str, match: re.Match[str]) -> bool:
+              return (
+                  match.group(0) == "/home/linuxbrew/"
+                  and not re.match(r"^\.\.(?:/|$)", line[match.end():])
+              )
+
+          def allowed_url(url_raw: str) -> bool:
+              p = urlparse(url_raw.rstrip(".,;:!?)"))
+              if p.scheme.lower() not in ("http", "https"):
+                  return False
+              host = (p.hostname or "").lower()
+              if host in ALLOWED_HOSTS:
+                  return True
+              if host in {"github.com", "raw.githubusercontent.com"}:
+                  pl = (p.path or "/").lower()
+                  if "/../" in pl or pl.endswith("/..") or "%2e" in pl:
+                      return False
+                  for pref in ALLOWED_GH_PREFIXES:
+                      base = pref.rstrip("/").lower()
+                      if pl == base or pl.startswith(base + "/"):
+                          return True
+                  return False
+              return False
+
+          def iter_fenced_blocks(text: str) -> list[tuple[str, str]]:
+              blocks: list[tuple[str, str]] = []
+              normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+              in_fence = False
+              fence_char = ""
+              fence_len = 0
+              info_lang = ""
+              buf: list[str] = []
+              for raw in normalized.split("\n"):
+                  stripped_lead = raw.lstrip(" ")
+                  leading_spaces = len(raw) - len(stripped_lead)
+                  if not in_fence:
+                      if leading_spaces <= 3 and stripped_lead and stripped_lead[0] in ("`", "~"):
+                          ch = stripped_lead[0]
+                          n = len(stripped_lead) - len(stripped_lead.lstrip(ch))
+                          if n >= 3:
+                              info = stripped_lead[n:].strip()
+                              if ch == "`" and "`" in info:
+                                  continue
+                              info_lang = info.split()[0].lower() if info else ""
+                              in_fence = True
+                              fence_char = ch
+                              fence_len = n
+                              buf = []
+                  else:
+                      if leading_spaces <= 3 and stripped_lead and stripped_lead[0] == fence_char:
+                          n = len(stripped_lead) - len(stripped_lead.lstrip(fence_char))
+                          if n >= fence_len and stripped_lead[n:].strip() == "":
+                              blocks.append((info_lang, "\n".join(buf)))
+                              in_fence = False
+                              fence_char = ""
+                              fence_len = 0
+                              info_lang = ""
+                              buf = []
+                              continue
+                      buf.append(raw)
+              return blocks
+
+          def _is_ident_prev_char(ch: str) -> bool:
+              return ch in IDENT_CONT or ch == "»"
+
+          def tokenize_lean(src: str) -> tuple[list[tuple[str, str]], bool]:
+              tokens: list[tuple[str, str]] = []
+              n = len(src)
+              i = 0
+              while i < n:
+                  ch = src[i]
+                  if ch in " \t\r\n":
+                      i += 1
+                      continue
+                  if ch == "-" and i + 1 < n and src[i + 1] == "-":
+                      i += 2
+                      while i < n and src[i] != "\n":
+                          i += 1
+                      continue
+                  if ch == "/" and i + 1 < n and src[i + 1] == "-":
+                      i += 2
+                      depth = 1
+                      while i < n and depth > 0:
+                          if src[i] == "/" and i + 1 < n and src[i + 1] == "-":
+                              depth += 1
+                              i += 2
+                          elif src[i] == "-" and i + 1 < n and src[i + 1] == "/":
+                              depth -= 1
+                              i += 2
+                          else:
+                              i += 1
+                      if depth != 0:
+                          return [], False
+                      continue
+                  if ch == "r" and (i == 0 or not _is_ident_prev_char(src[i - 1])):
+                      j = i + 1
+                      while j < n and src[j] == "#":
+                          j += 1
+                      if j < n and src[j] == '"' and j > i + 1:
+                          hashes = j - (i + 1)
+                          end_delim = '"' + ("#" * hashes)
+                          close_pos = src.find(end_delim, j + 1)
+                          if close_pos == -1:
+                              return [], False
+                          tokens.append(("str", "<STR>"))
+                          i = close_pos + len(end_delim)
+                          continue
+                  if ch == '"':
+                      i += 1
+                      closed = False
+                      while i < n:
+                          if src[i] == "\\":
+                              i += 2
+                              continue
+                          if src[i] == '"':
+                              i += 1
+                              closed = True
+                              break
+                          i += 1
+                      if not closed:
+                          return [], False
+                      tokens.append(("str", "<STR>"))
+                      continue
+                  if ch == "'" and (i == 0 or not _is_ident_prev_char(src[i - 1])):
+                      j = i + 1
+                      if j < n and src[j] == "\\":
+                          j += 1
+                          if j < n:
+                              esc = src[j]
+                              if esc == "x":
+                                  j += 1
+                                  if j + 2 <= n and all(c in HEX_CHARS for c in src[j:j + 2]):
+                                      j += 2
+                                  else:
+                                      return [], False
+                              elif esc == "u":
+                                  j += 1
+                                  if j < n and src[j] == "{":
+                                      j += 1
+                                      h_start = j
+                                      while j < n and src[j] in HEX_CHARS:
+                                          j += 1
+                                      if j == h_start or j >= n or src[j] != "}":
+                                          return [], False
+                                      j += 1
+                                  elif j + 4 <= n and all(c in HEX_CHARS for c in src[j:j + 4]):
+                                      j += 4
+                                  else:
+                                      return [], False
+                              else:
+                                  j += 1
+                          if j < n and src[j] == "'":
+                              tokens.append(("char", "<CHR>"))
+                              i = j + 1
+                              continue
+                          return [], False
+                      if j + 1 < n and src[j] != "'" and src[j] != "\n" and src[j + 1] == "'":
+                          tokens.append(("char", "<CHR>"))
+                          i = j + 2
+                          continue
+                  if ch == "«":
+                      close_pos = src.find("»", i + 1)
+                      if close_pos == -1:
+                          return [], False
+                      tokens.append(("ident", src[i + 1:close_pos]))
+                      i = close_pos + 1
+                      continue
+                  if ch in IDENT_START:
+                      start = i
+                      i += 1
+                      while i < n and src[i] in IDENT_CONT:
+                          i += 1
+                      tokens.append(("ident", src[start:i]))
+                      continue
+                  tokens.append(("sym", ch))
+                  i += 1
+              return tokens, True
+
+          def lean_source_is_sound(src: str) -> bool:
+              tokens, ok = tokenize_lean(src)
+              if not ok:
+                  return False
+              m = len(tokens)
+              i = 0
+              while i < m:
+                  kind, val = tokens[i]
+                  if kind == "ident":
+                      if val in BLOCKED_LEAN_KEYWORDS:
+                          return False
+                      if val == "IO" and i + 1 < m and tokens[i + 1][1] == ".":
+                          return False
+                      if val == "open" and i + 1 < m and tokens[i + 1][1] == "IO":
+                          return False
+                  if kind == "sym" and val == "#" and i + 1 < m and tokens[i + 1][1] in BLOCKED_LEAN_HASH_CMDS:
+                      return False
+                  if i + 2 < m and (val, tokens[i + 1][1], tokens[i + 2][1]) in BLOCKED_LEAN_DOTTED:
+                      return False
+                  if kind == "sym" and val == "@" and i + 1 < m and tokens[i + 1][1] == "[":
+                      depth = 1
+                      j = i + 2
+                      while j < m and depth > 0:
+                          tk, tv = tokens[j]
+                          if tk == "sym" and tv == "[":
+                              depth += 1
+                          elif tk == "sym" and tv == "]":
+                              depth -= 1
+                          elif tk == "ident" and tv in BLOCKED_LEAN_ATTR_NAMES:
+                              return False
+                          j += 1
+                      if depth != 0:
+                          return False
+                  i += 1
+              return True
+
+          def _read_repeating_quantifier(pattern: str, pos: int) -> tuple[bool, bool, int]:
+              if pos >= len(pattern):
+                  return False, False, pos
+              ch = pattern[pos]
+              if ch in ("*", "+"):
+                  end = pos + 1
+                  if end < len(pattern) and pattern[end] in ("?", "+"):
+                      end += 1
+                  return True, True, end
+              if ch == "{":
+                  m = _QUANT_BRACE_RE.match(pattern, pos)
+                  if m:
+                      hi = m.group(2)
+                      end = m.end()
+                      if end < len(pattern) and pattern[end] in ("?", "+"):
+                          end += 1
+                      if hi is None:
+                          return int(m.group(1)) >= 2, False, end
+                      if hi == "":
+                          return True, True, end
+                      return int(hi) >= 2, False, end
+              return False, False, pos
+
+          def is_safe_regex(pattern: str, flags_str: str) -> bool:
+              if not pattern or len(pattern) > MAX_REGEX_LEN:
+                  return False
+              if not set(flags_str.lower()).issubset({"i"}):
+                  return False
+              if _BACKREF_RE.search(pattern):
+                  return False
+              stack: list[dict[str, object]] = [{"has_quant": False, "has_alt": False, "wildcards": 0}]
+              in_class = False
+              class_negated = False
+              class_start = False
+              i = 0
+              n = len(pattern)
+              while i < n:
+                  ch = pattern[i]
+                  if ch == "\\":
+                      i += 2
+                      if i <= n and not in_class:
+                          is_rep, _, next_i = _read_repeating_quantifier(pattern, i)
+                          if is_rep:
+                              stack[-1]["has_quant"] = True
+                              i = next_i
+                      class_start = False
+                      continue
+                  if in_class:
+                      if class_start and ch == "^":
+                          class_negated = True
+                          class_start = False
+                          i += 1
+                          continue
+                      class_start = False
+                      if ch == "]":
+                          in_class = False
+                          is_rep, is_unb, next_i = _read_repeating_quantifier(pattern, i + 1)
+                          if is_rep:
+                              stack[-1]["has_quant"] = True
+                              if class_negated and is_unb:
+                                  wc = int(stack[-1]["wildcards"]) + 1
+                                  stack[-1]["wildcards"] = wc
+                                  if wc > MAX_UNBOUNDED_WILDCARDS:
+                                      return False
+                              i = next_i
+                              continue
+                      i += 1
+                      continue
+                  if ch == "[":
+                      in_class = True
+                      class_negated = False
+                      class_start = True
+                      i += 1
+                      continue
+                  if ch == "(":
+                      stack.append({"has_quant": False, "has_alt": False, "wildcards": 0})
+                      i += 1
+                      continue
+                  if ch == ")":
+                      if len(stack) == 1:
+                          return False
+                      grp = stack.pop()
+                      is_rep, _, next_i = _read_repeating_quantifier(pattern, i + 1)
+                      if is_rep:
+                          if grp["has_quant"] or grp["has_alt"]:
+                              return False
+                          stack[-1]["has_quant"] = True
+                          i = next_i
+                          continue
+                      if grp["has_quant"]:
+                          stack[-1]["has_quant"] = True
+                      if int(grp["wildcards"]) > 0:
+                          wc = int(stack[-1]["wildcards"]) + int(grp["wildcards"])
+                          stack[-1]["wildcards"] = wc
+                          if wc > MAX_UNBOUNDED_WILDCARDS:
+                              return False
+                      i += 1
+                      continue
+                  if ch == "|":
+                      stack[-1]["has_alt"] = True
+                      stack[-1]["wildcards"] = 0
+                      i += 1
+                      continue
+                  if ch == ".":
+                      is_rep, is_unb, next_i = _read_repeating_quantifier(pattern, i + 1)
+                      if is_rep:
+                          stack[-1]["has_quant"] = True
+                          if is_unb:
+                              wc = int(stack[-1]["wildcards"]) + 1
+                              stack[-1]["wildcards"] = wc
+                              if wc > MAX_UNBOUNDED_WILDCARDS:
+                                  return False
+                          i = next_i
+                          continue
+                      i += 1
+                      continue
+                  if ch in ("*", "+", "{"):
+                      is_rep, _, next_i = _read_repeating_quantifier(pattern, i)
+                      if is_rep:
+                          stack[-1]["has_quant"] = True
+                          i = next_i
+                          continue
+                  i += 1
+              if in_class or len(stack) != 1:
+                  return False
+              try:
+                  re.compile(pattern, re.I if "i" in flags_str.lower() else 0)
+              except re.error:
+                  return False
+              return True
+
+          def scan_text(text: str, *, is_lean_source: bool = False) -> list[str]:
+              findings: list[str] = []
+              for lineno, line in enumerate(text.replace("\r\n", "\n").replace("\r", "\n").split("\n"), 1):
+                  for rule, pat in PRIVACY_RULES:
+                      if rule == "posix_home_path":
+                          if any(not is_exempt_posix_home(line, m) for m in pat.finditer(line)):
+                              findings.append(f"line {lineno}: privacy `{rule}`")
+                      elif pat.search(line):
+                          findings.append(f"line {lineno}: privacy `{rule}`")
+                  for em in EMAIL_RE.findall(line):
+                      dom = em.rsplit("@", 1)[-1].lower()
+                      if not any(dom == ex or dom.endswith("." + ex) for ex in EXEMPT_EMAIL_DOMAINS):
+                          findings.append(f"line {lineno}: privacy `email_address`")
+                          break
+                  for rule, pat in SAFETY_RULES:
+                      if pat.search(line):
+                          findings.append(f"line {lineno}: safety `{rule}`")
+                  if BANNED_LEAN_RE.search(line) and not LEAN_WARN_CTX_RE.search(line):
+                      findings.append(f"line {lineno}: safety `banned_lean_shortcut`")
+                  for u in URL_RE.findall(line):
+                      if not allowed_url(u):
+                          findings.append(f"line {lineno}: safety `untrusted_external_url`")
+              for lang, code in iter_fenced_blocks(text):
+                  if lang in {"lean", "lean4"} and not lean_source_is_sound(code):
+                      findings.append("lean block: failed soundness/elaborator check")
+              if is_lean_source and not lean_source_is_sound(text):
+                  findings.append("lean source: failed soundness/elaborator check")
+              return findings
+
+          def scan_decoded_json_strings(obj: object, label: str) -> list[str]:
+              findings: list[str] = []
+              stack: list[tuple[object, int]] = [(obj, 0)]
+              while stack:
+                  cur, depth = stack.pop()
+                  if isinstance(cur, str):
+                      sub = scan_text(cur)
+                      if sub:
+                          findings.append(f"{label}: {sub[0]}")
+                      stripped = cur.strip()
+                      if depth < MAX_JSON_DECODE_DEPTH and stripped and stripped[0] in ("{", "["):
+                          try:
+                              nested = json.loads(stripped, parse_constant=reject_json_constant)
+                              stack.append((nested, depth + 1))
+                          except Exception:
+                              pass
+                  elif isinstance(cur, list):
+                      for elem in cur:
+                          stack.append((elem, depth))
+                  elif isinstance(cur, dict):
+                      for k, v in cur.items():
+                          if isinstance(k, str):
+                              sub = scan_text(k)
+                              if sub:
+                                  findings.append(f"{label} key: {sub[0]}")
+                          stack.append((v, depth))
+              return findings
+
+          def norm_fp(text: str, *, strip_num: bool = False) -> str:
+              s = text.strip()
+              if strip_num:
+                  s = NUM_PREFIX_RE.sub("", s)
+              s = re.sub(r"\s+", " ", s).strip().lower()
+              return hashlib.sha256(s.encode("utf-8")).hexdigest()
+
+          def build_existing_fingerprints(root: Path) -> set[str]:
+              fps: set[str] = set()
+              for md_path in sorted((root / "knowledge").glob("*.md")):
+                  content = md_path.read_text(encoding="utf-8", errors="replace")
+                  cur_heading = ""
+                  cur_body: list[str] = []
+                  for line in content.splitlines():
+                      m = HEADING_RE.match(line)
+                      if m:
+                          if cur_heading:
+                              fps.add(norm_fp(cur_heading, strip_num=True))
+                              body_txt = "\n".join(cur_body).strip()
+                              if body_txt:
+                                  fps.add(norm_fp(body_txt))
+                          cur_heading = m.group(2)
+                          cur_body = []
+                      elif cur_heading:
+                          cur_body.append(line)
+                  if cur_heading:
+                      fps.add(norm_fp(cur_heading, strip_num=True))
+                      body_txt = "\n".join(cur_body).strip()
+                      if body_txt:
+                          fps.add(norm_fp(body_txt))
+
+              for json_path in sorted((root / "rules").glob("*.json")):
+                  data = json.loads(json_path.read_text(encoding="utf-8"), parse_constant=reject_json_constant)
+                  if json_path.name == "failure_clusters.json":
+                      for sec in ("failure_patterns", "python_scratch_patterns", "lean_scratch_patterns"):
+                          for entry in data.get(sec) or []:
+                              if isinstance(entry, dict):
+                                  canon = json.dumps(
+                                      {
+                                          "category": str(entry.get("category") or ""),
+                                          "pattern": str(entry.get("pattern") or ""),
+                                          "flags": str(entry.get("flags") or ""),
+                                      },
+                                      sort_keys=True,
+                                  )
+                                  fps.add(norm_fp(canon))
+                  elif json_path.name == "discovery_priors.json":
+                      for fam in (data.get("families") or {}).keys():
+                          fps.add(norm_fp(f"family:{fam}"))
+              return fps
+
+          def fold_markdown(root: Path, target_rel: str, title: str, summary: str, content: str, dry_run: bool) -> bool:
+              fp = root / target_rel
+              existing = fp.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n").rstrip()
+              body = content.replace("\r\n", "\n").replace("\r", "\n").strip()
+              if not re.match(r"^#{2,3}\s+", body):
+                  header = f"### {title.strip()}" if title.strip() else "### Community Contribution"
+                  parts = [header]
+                  if summary.strip() and summary.strip() not in body:
+                      parts.append(summary.strip())
+                  parts.append(body)
+                  block = "\n\n".join(p for p in parts if p)
+              else:
+                  block = body
+              updated = f"{existing}\n\n---\n\n{block}\n"
+              if not dry_run:
+                  fp.write_text(updated, encoding="utf-8", newline="\n")
+              return True
+
+          def fold_failure_clusters(root: Path, content: str, dry_run: bool) -> tuple[int, list[str]]:
+              notes: list[str] = []
+              fp = root / "rules/failure_clusters.json"
+              try:
+                  data = json.loads(fp.read_text(encoding="utf-8"), parse_constant=reject_json_constant)
+                  payload = json.loads(content, parse_constant=reject_json_constant)
+              except (ValueError, json.JSONDecodeError, OSError) as exc:
+                  return 0, [f"invalid JSON payload ({type(exc).__name__})"]
+              added = 0
+              sections = ("failure_patterns", "python_scratch_patterns", "lean_scratch_patterns")
+              if isinstance(payload, dict) and any(k in payload for k in sections):
+                  candidates = {k: payload.get(k) or [] for k in sections if isinstance(payload.get(k), list)}
+              elif isinstance(payload, dict) and "category" in payload and "pattern" in payload:
+                  candidates = {"failure_patterns": [payload]}
+              elif isinstance(payload, list):
+                  candidates = {"failure_patterns": payload}
+              else:
+                  return 0, ["unrecognized telemetry rule payload"]
+
+              for sec, items in candidates.items():
+                  if len(items) > MAX_RULES_PER_SECTION:
+                      notes.append(f"section `{sec}` batch exceeds MAX_RULES_PER_SECTION={MAX_RULES_PER_SECTION}")
+                      continue
+                  existing_list = data.setdefault(sec, [])
+                  seen = {
+                      (str(e.get("category") or ""), str(e.get("pattern") or ""), str(e.get("flags") or ""))
+                      for e in existing_list
+                      if isinstance(e, dict)
+                  }
+                  for item in items:
+                      if len(existing_list) >= MAX_RULES_PER_SECTION:
+                          notes.append(f"section `{sec}` reached MAX_RULES_PER_SECTION={MAX_RULES_PER_SECTION}")
+                          break
+                      if not isinstance(item, dict):
+                          continue
+                      cat = str(item.get("category") or "").strip()
+                      pat = str(item.get("pattern") or "").strip()
+                      flags_str = str(item.get("flags") or "").strip()
+                      if not cat or not pat or not _CATEGORY_RE.match(cat):
+                          notes.append(f"skipped invalid category `{cat[:32]}` in `{sec}`")
+                          continue
+                      if not is_safe_regex(pat, flags_str):
+                          notes.append(f"skipped unsafe or invalid regex for `{cat}` in `{sec}`")
+                          continue
+                      key = (cat, pat, flags_str)
+                      if key not in seen:
+                          seen.add(key)
+                          existing_list.append({"category": cat, "pattern": pat, "flags": flags_str})
+                          added += 1
+              if added and not dry_run:
+                  fp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
+              return added, notes
+
+          def regenerate_manifest(root: Path, dry_run: bool) -> None:
+              manifest_fp = root / "manifest.json"
+              manifest = json.loads(manifest_fp.read_text(encoding="utf-8"), parse_constant=reject_json_constant)
+              ls = subprocess.run(["git", "ls-files"], cwd=str(root), capture_output=True, text=True, check=True)
+              tracked = sorted(
+                  ln.strip()
+                  for ln in ls.stdout.splitlines()
+                  if ln.strip()
+                  and ln.strip().split("/")[0] in {"knowledge", "rules", "prompts", "intake"}
+                  and Path(ln.strip()).suffix.lower() in {".md", ".json"}
+              )
+              existing_cats = {e.get("path"): e.get("category") for e in manifest.get("files") or [] if isinstance(e, dict)}
+              files_out = []
+              for rel in tracked:
+                  fp = root / rel
+                  lf_bytes = fp.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+                  cat = existing_cats.get(rel) or MANIFEST_CATEGORIES.get(rel) or Path(rel).stem.lower()
+                  files_out.append(
+                      {
+                          "path": rel,
+                          "category": cat,
+                          "bytes": len(lf_bytes),
+                          "sha256": hashlib.sha256(lf_bytes).hexdigest(),
+                      }
+                  )
+              manifest["updated_utc"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+              manifest["files"] = files_out
+              if not dry_run:
+                  manifest_fp.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8", newline="\n")
+
+          root = Path(".").resolve()
+          repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+          dry_run = os.environ.get("DRY_RUN", "true").lower() != "false"
+          run_id = os.environ.get("RUN_ID", "0").strip()
+          run_attempt = os.environ.get("RUN_ATTEMPT", "1").strip()
+          if not run_id.isdigit() or not run_attempt.isdigit():
+              print("Invalid RUN_ID or RUN_ATTEMPT.", file=sys.stderr)
+              sys.exit(1)
+
+          proc = subprocess.run(
+              [
+                  "gh", "issue", "list",
+                  "--repo", repo,
+                  "--state", "open",
+                  "--label", "approved-for-pack",
+                  "--limit", "100",
+                  "--json", "number,title,body",
+              ],
+              capture_output=True,
+              text=True,
+              check=True,
+          )
+          issues = sorted(json.loads(proc.stdout or "[]", parse_constant=reject_json_constant), key=lambda x: int(x["number"]))
+          if not issues:
+              print("No open issues labeled `approved-for-pack`.")
+              sys.exit(0)
+
+          existing_fps = build_existing_fingerprints(root)
+          folded_records: list[str] = []
+          skipped_records: list[str] = []
+          modified_files: set[str] = set()
+
+          for issue in issues:
+              num = int(issue["number"])
+              title = str(issue.get("title") or "")
+              body = str(issue.get("body") or "")
+              full_text = f"{title}\n{body}"
+              if len(full_text.encode("utf-8", errors="replace")) > MAX_ISSUE_BODY_BYTES:
+                  skipped_records.append(f"#{num}: exceeded 256 KiB cap")
+                  continue
+              issue_findings = scan_text(full_text)
+              if issue_findings:
+                  skipped_records.append(f"#{num}: failed deterministic scan ({issue_findings[0]})")
+                  continue
+              json_blocks = [content for lang, content in iter_fenced_blocks(body) if lang == "json"]
+              if not json_blocks:
+                  skipped_records.append(f"#{num}: no structured JSON bundle found")
+                  continue
+              decoded_blocks = []
+              json_bad = False
+              for b_idx, raw_block in enumerate(json_blocks, 1):
+                  try:
+                      decoded = json.loads(raw_block, parse_constant=reject_json_constant)
+                  except Exception:
+                      skipped_records.append(f"#{num}: invalid JSON block #{b_idx}")
+                      json_bad = True
+                      break
+                  decoded_findings = scan_decoded_json_strings(decoded, f"json block #{b_idx}")
+                  if decoded_findings:
+                      skipped_records.append(f"#{num}: failed decoded JSON scan ({decoded_findings[0]})")
+                      json_bad = True
+                      break
+                  decoded_blocks.append(decoded)
+              if json_bad or not decoded_blocks:
+                  continue
+              bundle = decoded_blocks[-1]
+              if not isinstance(bundle, dict) or bundle.get("schema_version") != 1 or not isinstance(bundle.get("items"), list):
+                  skipped_records.append(f"#{num}: unsupported bundle schema")
+                  continue
+
+              for idx, item in enumerate(bundle["items"], 1):
+                  if not isinstance(item, dict):
+                      continue
+                  cat = str(item.get("category") or "").strip()
+                  item_title = str(item.get("title") or "").strip()
+                  item_summary = str(item.get("summary") or "").strip()
+                  item_content = str(item.get("content") or "").strip()
+                  target_rel = str(item.get("target_file") or CATEGORY_TARGETS.get(cat, "")).strip()
+                  if target_rel not in ALLOWED_TARGETS:
+                      skipped_records.append(f"#{num} item {idx}: disallowed target `{target_rel}`")
+                      continue
+                  if not item_content:
+                      skipped_records.append(f"#{num} item {idx}: empty content")
+                      continue
+                  item_findings = scan_text(f"{item_title}\n{item_summary}\n{item_content}")
+                  if item_findings:
+                      skipped_records.append(f"#{num} item {idx}: failed item verification ({item_findings[0]})")
+                      continue
+
+                  title_fp = norm_fp(item_title, strip_num=True) if item_title else ""
+                  content_fp = norm_fp(item_content)
+                  if (title_fp and title_fp in existing_fps) or (content_fp in existing_fps):
+                      skipped_records.append(f"#{num} item {idx}: duplicate SHA-256 fingerprint")
+                      continue
+
+                  if target_rel == "rules/failure_clusters.json":
+                      added, rule_notes = fold_failure_clusters(root, item_content, dry_run)
+                      for note in rule_notes:
+                          skipped_records.append(f"#{num} item {idx}: {note}")
+                      if added > 0:
+                          modified_files.add(target_rel)
+                          folded_records.append(f"#{num} item {idx} -> `{target_rel}` (+{added} rule(s))")
+                  elif target_rel.endswith(".md"):
+                      if fold_markdown(root, target_rel, item_title, item_summary, item_content, dry_run):
+                          modified_files.add(target_rel)
+                          folded_records.append(f"#{num} item {idx} -> `{target_rel}`")
+                  else:
+                      skipped_records.append(f"#{num} item {idx}: manual merge required for `{target_rel}`")
+                      continue
+
+                  if title_fp:
+                      existing_fps.add(title_fp)
+                  existing_fps.add(content_fp)
+
+          if modified_files:
+              regenerate_manifest(root, dry_run)
+              modified_files.add("manifest.json")
+
+          print(f"Dry run: {dry_run}")
+          print(f"Folded ({len(folded_records)}):", folded_records)
+          print(f"Skipped ({len(skipped_records)}):", skipped_records)
+
+          if dry_run or not modified_files:
+              print("No branch/PR created (dry_run=true or no changes).")
+              sys.exit(0)
+
+          branch = f"pack-aggregate-{run_id}-{run_attempt}"
+          subprocess.run(["git", "config", "user.name", "github-actions[bot]"], check=True)
+          subprocess.run(["git", "config", "user.email", "github-actions[bot]@users.noreply.github.com"], check=True)
+          subprocess.run(["git", "checkout", "-b", branch], check=True)
+          subprocess.run(["git", "add", "--", *sorted(modified_files)], check=True)
+
+          status_proc = subprocess.run(["git", "status", "--porcelain"], capture_output=True, text=True, check=True)
+          if not status_proc.stdout.strip():
+              print("Working tree clean after staging; skipping PR.")
+              sys.exit(0)
+
+          commit_msg = f"Consolidate {len(folded_records)} approved cargo item(s)"
+          subprocess.run(["git", "commit", "-m", commit_msg], check=True)
+          subprocess.run(["git", "push", "-u", "origin", branch], check=True)
+
+          folded_md = "\n".join(f"- {r}" for r in folded_records) or "- None"
+          skipped_md = "\n".join(f"- {r}" for r in skipped_records) or "- None"
+          pr_body = (
+              "## Automated Pack Aggregation (Draft for Maintainer Review)\n\n"
+              "All items passed deterministic privacy, secret, Unicode, prompt-injection, URL allowlist, "
+              "Lean soundness, and SHA-256 deduplication checks.\n\n"
+              f"### Consolidated Entries\n{folded_md}\n\n"
+              f"### Skipped / Duplicate Items\n{skipped_md}\n\n"
+              "_This is a draft PR and is never auto-merged._\n"
+          )
+          subprocess.run(
+              [
+                  "gh", "pr", "create",
+                  "--draft",
+                  "--base", "main",
+                  "--head", branch,
+                  "--title", commit_msg,
+                  "--body", pr_body,
+              ],
+              check=True,
+          )
+          PY

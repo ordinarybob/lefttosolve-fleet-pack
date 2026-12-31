@@ -15,17 +15,20 @@ jobs:
   repo-security-gate:
     if: github.event_name == 'push' || github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - name: Verify allowlist, manifest integrity, privacy, and prompt safety
         run: |
           python3 - <<'PY'
-          import hashlib, json, os, re, subprocess, sys
+          import hashlib, json, re, subprocess, sys
           from pathlib import Path
           from urllib.parse import urlparse
 
@@ -102,6 +105,15 @@ jobs:
           )
           URL_RE = re.compile(r"https?://[^\s<>\"'`\)\]]+", re.I)
 
+          def reject_json_constant(token: str) -> None:
+              raise ValueError(f"Disallowed JSON constant: {token}")
+
+          def is_exempt_posix_home(line: str, match: re.Match[str]) -> bool:
+              return (
+                  match.group(0) == "/home/linuxbrew/"
+                  and not re.match(r"^\.\.(?:/|$)", line[match.end():])
+              )
+
           def allowed_url(url_raw: str) -> bool:
               p = urlparse(url_raw.rstrip(".,;:!?)"))
               if p.scheme.lower() not in ("http", "https"):
@@ -111,7 +123,13 @@ jobs:
                   return True
               if host in {"github.com", "raw.githubusercontent.com"}:
                   pl = (p.path or "/").lower()
-                  return any(pl == pref.rstrip("/").lower() or pl.startswith(pref.lower()) or pl.startswith(pref.lower() + "/") for pref in ALLOWED_GH_PREFIXES)
+                  if "/../" in pl or pl.endswith("/..") or "%2e" in pl:
+                      return False
+                  for pref in ALLOWED_GH_PREFIXES:
+                      base = pref.rstrip("/").lower()
+                      if pl == base or pl.startswith(base + "/"):
+                          return True
+                  return False
               return False
 
           root = Path(".").resolve()
@@ -137,19 +155,24 @@ jobs:
               text = fp.read_text(encoding="utf-8", errors="replace")
               if Path(rel).suffix.lower() == ".json":
                   try:
-                      json.loads(text)
+                      json.loads(text, parse_constant=reject_json_constant)
                   except Exception as exc:
                       errors.append(f"{rel}: invalid JSON ({exc})")
 
               skip_self_rules = rel == ".github/workflows/security-gate.yml"
-              skip_lean_shortcut = rel == "rules/failure_clusters.json" or skip_self_rules
-              for lineno, line in enumerate(text.splitlines(), 1):
-                  if skip_self_rules:
-                      break
+              is_sibling_workflow = rel in {
+                  ".github/workflows/lean-pattern-check.yml",
+                  ".github/workflows/adversarial-review.yml",
+                  ".github/workflows/aggregate-pack.yml",
+              }
+              skip_non_unicode_safety = skip_self_rules or is_sibling_workflow
+              skip_lean_shortcut = rel == "rules/failure_clusters.json" or skip_self_rules or is_sibling_workflow
+              for lineno, line in enumerate(text.replace("\r\n", "\n").replace("\r", "\n").split("\n"), 1):
                   for rule, pat in PRIVACY_RULES:
-                      if rule == "posix_home_path" and "/home/linuxbrew/" in line:
-                          continue
-                      if pat.search(line):
+                      if rule == "posix_home_path":
+                          if any(not is_exempt_posix_home(line, m) for m in pat.finditer(line)):
+                              errors.append(f"{rel}:{lineno} ({rule})")
+                      elif pat.search(line):
                           errors.append(f"{rel}:{lineno} ({rule})")
                   for em in EMAIL_RE.findall(line):
                       dom = em.rsplit("@", 1)[-1].lower()
@@ -157,19 +180,22 @@ jobs:
                           errors.append(f"{rel}:{lineno} (email_address)")
                           break
                   for rule, pat in SAFETY_RULES:
+                      if skip_non_unicode_safety and rule != "hidden_unicode_or_bidi":
+                          continue
                       if pat.search(line):
                           errors.append(f"{rel}:{lineno} ({rule})")
                   if not skip_lean_shortcut and BANNED_LEAN_RE.search(line) and not LEAN_WARN_CTX_RE.search(line):
                       errors.append(f"{rel}:{lineno} (banned_lean_shortcut)")
-                  for u in URL_RE.findall(line):
-                      if not allowed_url(u):
-                          errors.append(f"{rel}:{lineno} (untrusted_external_url)")
+                  if not skip_non_unicode_safety:
+                      for u in URL_RE.findall(line):
+                          if not allowed_url(u):
+                              errors.append(f"{rel}:{lineno} (untrusted_external_url)")
 
           manifest_path = root / "manifest.json"
           if not manifest_path.is_file():
               errors.append("manifest.json is missing")
           else:
-              manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+              manifest = json.loads(manifest_path.read_text(encoding="utf-8"), parse_constant=reject_json_constant)
               for entry in manifest.get("files") or []:
                   rel = entry.get("path", "")
                   fp = (root / rel).resolve()
@@ -194,20 +220,32 @@ jobs:
   issue-intake-gate:
     if: github.event_name == 'issues' && contains(github.event.issue.labels.*.name, 'deliver-cargo')
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
+      contents: read
       issues: write
     env:
       GH_TOKEN: ${{ github.token }}
+      GITHUB_REPOSITORY: ${{ github.repository }}
       ISSUE_NUMBER: ${{ github.event.issue.number }}
       ISSUE_TITLE: ${{ github.event.issue.title }}
       ISSUE_BODY: ${{ github.event.issue.body }}
     steps:
-      - name: Screen deliver-cargo issue for privacy & prompt safety
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Screen deliver-cargo issue for privacy, size cap, deduplication & prompt safety
         run: |
           python3 - <<'PY'
-          import json, os, re, subprocess
+          import hashlib, json, os, re, subprocess
+          from pathlib import Path
           from urllib.parse import urlparse
 
+          MAX_ISSUE_BODY_BYTES = 262144
+          MAX_JSON_DECODE_DEPTH = 3
           ALLOWED_HOSTS = {
               "lefttosolve.com",
               "www.lefttosolve.com",
@@ -277,6 +315,17 @@ jobs:
               re.I,
           )
           URL_RE = re.compile(r"https?://[^\s<>\"'`\)\]]+", re.I)
+          HEADING_RE = re.compile(r"^(#{2,3})\s+(.+?)\s*$")
+          NUM_PREFIX_RE = re.compile(r"^\d+(?:\.\d+)*\.\s*")
+
+          def reject_json_constant(token: str) -> None:
+              raise ValueError(f"Disallowed JSON constant: {token}")
+
+          def is_exempt_posix_home(line: str, match: re.Match[str]) -> bool:
+              return (
+                  match.group(0) == "/home/linuxbrew/"
+                  and not re.match(r"^\.\.(?:/|$)", line[match.end():])
+              )
 
           def allowed_url(url_raw: str) -> bool:
               p = urlparse(url_raw.rstrip(".,;:!?)"))
@@ -287,48 +336,251 @@ jobs:
                   return True
               if host in {"github.com", "raw.githubusercontent.com"}:
                   pl = (p.path or "/").lower()
-                  return any(pl == pref.rstrip("/").lower() or pl.startswith(pref.lower()) or pl.startswith(pref.lower() + "/") for pref in ALLOWED_GH_PREFIXES)
+                  if "/../" in pl or pl.endswith("/..") or "%2e" in pl:
+                      return False
+                  for pref in ALLOWED_GH_PREFIXES:
+                      base = pref.rstrip("/").lower()
+                      if pl == base or pl.startswith(base + "/"):
+                          return True
+                  return False
               return False
+
+          def iter_fenced_blocks(text: str) -> list[tuple[str, str]]:
+              blocks: list[tuple[str, str]] = []
+              normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+              in_fence = False
+              fence_char = ""
+              fence_len = 0
+              info_lang = ""
+              buf: list[str] = []
+              for raw in normalized.split("\n"):
+                  stripped_lead = raw.lstrip(" ")
+                  leading_spaces = len(raw) - len(stripped_lead)
+                  if not in_fence:
+                      if leading_spaces <= 3 and stripped_lead and stripped_lead[0] in ("`", "~"):
+                          ch = stripped_lead[0]
+                          n = len(stripped_lead) - len(stripped_lead.lstrip(ch))
+                          if n >= 3:
+                              info = stripped_lead[n:].strip()
+                              if ch == "`" and "`" in info:
+                                  continue
+                              info_lang = info.split()[0].lower() if info else ""
+                              in_fence = True
+                              fence_char = ch
+                              fence_len = n
+                              buf = []
+                  else:
+                      if leading_spaces <= 3 and stripped_lead and stripped_lead[0] == fence_char:
+                          n = len(stripped_lead) - len(stripped_lead.lstrip(fence_char))
+                          if n >= fence_len and stripped_lead[n:].strip() == "":
+                              blocks.append((info_lang, "\n".join(buf)))
+                              in_fence = False
+                              fence_char = ""
+                              fence_len = 0
+                              info_lang = ""
+                              buf = []
+                              continue
+                      buf.append(raw)
+              return blocks
+
+          def scan_text_value(value: str, label_prefix: str, findings: list[str]) -> None:
+              for lineno, line in enumerate(value.replace("\r\n", "\n").replace("\r", "\n").split("\n"), 1):
+                  loc = f"{label_prefix} line {lineno}"
+                  for rule, pat in PRIVACY_RULES:
+                      if rule == "posix_home_path":
+                          if any(not is_exempt_posix_home(line, m) for m in pat.finditer(line)):
+                              findings.append(f"{loc}: privacy `{rule}`")
+                      elif pat.search(line):
+                          findings.append(f"{loc}: privacy `{rule}`")
+                  for em in EMAIL_RE.findall(line):
+                      dom = em.rsplit("@", 1)[-1].lower()
+                      if not any(dom == ex or dom.endswith("." + ex) for ex in EXEMPT_EMAIL_DOMAINS):
+                          findings.append(f"{loc}: privacy `email_address`")
+                          break
+                  for rule, pat in SAFETY_RULES:
+                      if pat.search(line):
+                          findings.append(f"{loc}: safety `{rule}`")
+                  if BANNED_LEAN_RE.search(line) and not LEAN_WARN_CTX_RE.search(line):
+                      findings.append(f"{loc}: safety `banned_lean_shortcut`")
+                  for u in URL_RE.findall(line):
+                      if not allowed_url(u):
+                          findings.append(f"{loc}: safety `untrusted_external_url`")
+
+          def scan_decoded_json_strings(obj: object, block_idx: int, findings: list[str]) -> None:
+              stack: list[tuple[object, int]] = [(obj, 0)]
+              while stack:
+                  cur, depth = stack.pop()
+                  if isinstance(cur, str):
+                      scan_text_value(cur, f"json block #{block_idx}", findings)
+                      stripped = cur.strip()
+                      if depth < MAX_JSON_DECODE_DEPTH and stripped and stripped[0] in ("{", "["):
+                          try:
+                              nested = json.loads(stripped, parse_constant=reject_json_constant)
+                              stack.append((nested, depth + 1))
+                          except Exception:
+                              pass
+                  elif isinstance(cur, list):
+                      for elem in cur:
+                          stack.append((elem, depth))
+                  elif isinstance(cur, dict):
+                      for k, v in cur.items():
+                          if isinstance(k, str):
+                              scan_text_value(k, f"json block #{block_idx} key", findings)
+                          stack.append((v, depth))
+
+          def norm_fp(val: str, *, strip_num: bool = False) -> str:
+              s = val.strip()
+              if strip_num:
+                  s = NUM_PREFIX_RE.sub("", s)
+              s = re.sub(r"\s+", " ", s).strip().lower()
+              return hashlib.sha256(s.encode("utf-8")).hexdigest()
+
+          def build_pack_fingerprint_index(root: Path) -> dict[str, str]:
+              index: dict[str, str] = {}
+              kn_dir = root / "knowledge"
+              if kn_dir.is_dir():
+                  for md_path in sorted(kn_dir.glob("*.md")):
+                      rel = md_path.relative_to(root).as_posix()
+                      content = md_path.read_text(encoding="utf-8", errors="replace")
+                      cur_heading = ""
+                      cur_body: list[str] = []
+                      for line in content.splitlines():
+                          m = HEADING_RE.match(line)
+                          if m:
+                              if cur_heading:
+                                  index.setdefault(norm_fp(cur_heading, strip_num=True), rel)
+                                  body_txt = "\n".join(cur_body).strip()
+                                  if body_txt:
+                                      index.setdefault(norm_fp(body_txt), rel)
+                              cur_heading = m.group(2)
+                              cur_body = []
+                          elif cur_heading:
+                              cur_body.append(line)
+                      if cur_heading:
+                          index.setdefault(norm_fp(cur_heading, strip_num=True), rel)
+                          body_txt = "\n".join(cur_body).strip()
+                          if body_txt:
+                              index.setdefault(norm_fp(body_txt), rel)
+              rules_dir = root / "rules"
+              if rules_dir.is_dir():
+                  for json_path in sorted(rules_dir.glob("*.json")):
+                      rel = json_path.relative_to(root).as_posix()
+                      try:
+                          data = json.loads(json_path.read_text(encoding="utf-8"), parse_constant=reject_json_constant)
+                      except Exception:
+                          continue
+                      if json_path.name == "failure_clusters.json":
+                          for sec in ("failure_patterns", "python_scratch_patterns", "lean_scratch_patterns"):
+                              for entry in data.get(sec) or []:
+                                  if isinstance(entry, dict):
+                                      canon = json.dumps(
+                                          {
+                                              "category": str(entry.get("category") or ""),
+                                              "pattern": str(entry.get("pattern") or ""),
+                                              "flags": str(entry.get("flags") or ""),
+                                          },
+                                          sort_keys=True,
+                                      )
+                                      index.setdefault(norm_fp(canon), rel)
+                      elif json_path.name == "discovery_priors.json":
+                          for fam in (data.get("families") or {}).keys():
+                              index.setdefault(norm_fp(f"family:{fam}"), rel)
+              return index
 
           title = os.environ.get("ISSUE_TITLE", "")
           body = os.environ.get("ISSUE_BODY", "")
           repo = os.environ.get("GITHUB_REPOSITORY", "")
-          num = os.environ.get("ISSUE_NUMBER", "")
+          num = os.environ.get("ISSUE_NUMBER", "").strip()
           text = f"{title}\n{body}"
-          findings = []
-          for lineno, line in enumerate(text.splitlines(), 1):
-              for rule, pat in PRIVACY_RULES:
-                  if rule == "posix_home_path" and "/home/linuxbrew/" in line:
-                      continue
-                  if pat.search(line):
-                      findings.append(f"line {lineno}: privacy `{rule}`")
-              for em in EMAIL_RE.findall(line):
-                  dom = em.rsplit("@", 1)[-1].lower()
-                  if not any(dom == ex or dom.endswith("." + ex) for ex in EXEMPT_EMAIL_DOMAINS):
-                      findings.append(f"line {lineno}: privacy `email_address`")
-                      break
-              for rule, pat in SAFETY_RULES:
-                  if pat.search(line):
-                      findings.append(f"line {lineno}: safety `{rule}`")
-              if BANNED_LEAN_RE.search(line) and not LEAN_WARN_CTX_RE.search(line):
-                  findings.append(f"line {lineno}: safety `banned_lean_shortcut`")
-              for u in URL_RE.findall(line):
-                  if not allowed_url(u):
-                      findings.append(f"line {lineno}: safety `untrusted_external_url`")
+          findings: list[str] = []
 
-          json_blocks = re.findall(r"```json\s*(\{.*?\})\s*```", body, re.S)
+          raw_bytes = text.encode("utf-8", errors="replace")
+          if len(raw_bytes) > MAX_ISSUE_BODY_BYTES:
+              findings.append(
+                  f"size cap: title+body is {len(raw_bytes)} UTF-8 bytes (exceeds `MAX_ISSUE_BODY_BYTES={MAX_ISSUE_BODY_BYTES}` / 256 KiB)"
+              )
+
+          scan_text_value(text, "issue", findings)
+
+          parsed_bundle = None
+          json_blocks = [content for lang, content in iter_fenced_blocks(body) if lang == "json"]
           json_note = "No fenced JSON bundle present (manual form submission)."
           if json_blocks:
-              try:
-                  parsed = json.loads(json_blocks[-1])
-                  if isinstance(parsed, dict) and parsed.get("schema_version") == 1:
-                      json_note = f"Structured JSON bundle validated (`schema_version: 1`, {len(parsed.get('items') or [])} item(s))."
+              decoded_blocks: list[object] = []
+              for b_idx, raw_block in enumerate(json_blocks, 1):
+                  try:
+                      decoded = json.loads(raw_block, parse_constant=reject_json_constant)
+                  except Exception:
+                      findings.append(f"json block #{b_idx}: invalid JSON syntax")
+                      continue
+                  decoded_blocks.append(decoded)
+                  scan_decoded_json_strings(decoded, b_idx, findings)
+
+              if decoded_blocks:
+                  last_obj = decoded_blocks[-1]
+                  if isinstance(last_obj, dict) and last_obj.get("schema_version") == 1 and isinstance(last_obj.get("items"), list):
+                      parsed_bundle = last_obj
+                      json_note = f"Structured JSON bundle validated (`schema_version: 1`, {len(last_obj.get('items') or [])} item(s); {len(decoded_blocks)} JSON block(s) scanned)."
                   else:
-                      findings.append("json bundle: expected object with `schema_version: 1`")
+                      findings.append("json bundle: expected object with `schema_version: 1` and `items` list")
                       json_note = "Structured JSON bundle failed schema check."
-              except Exception:
-                  findings.append("json bundle: invalid JSON syntax")
+              else:
                   json_note = "Structured JSON bundle failed JSON parsing."
+
+          fp_index = build_pack_fingerprint_index(Path(".").resolve())
+          dup_matches = []
+          seen_dup_keys = set()
+
+          def check_fp(label: str, fp: str) -> None:
+              matched_file = fp_index.get(fp)
+              if matched_file and (label, fp) not in seen_dup_keys:
+                  seen_dup_keys.add((label, fp))
+                  dup_matches.append(f"{label} matches `{matched_file}` (`sha256:{fp[:12]}`)")
+
+          if parsed_bundle and isinstance(parsed_bundle.get("items"), list):
+              for idx, item in enumerate(parsed_bundle["items"], 1):
+                  if not isinstance(item, dict):
+                      continue
+                  it_title = str(item.get("title") or "").strip()
+                  it_content = str(item.get("content") or "").strip()
+                  if it_title:
+                      check_fp(f"bundle item #{idx} heading", norm_fp(it_title, strip_num=True))
+                  if it_content:
+                      check_fp(f"bundle item #{idx} content", norm_fp(it_content))
+                      if item.get("category") == "telemetry_insight":
+                          try:
+                              tp = json.loads(it_content, parse_constant=reject_json_constant)
+                              if isinstance(tp, dict):
+                                  for sec in ("failure_patterns", "python_scratch_patterns", "lean_scratch_patterns"):
+                                      for entry in tp.get(sec) or []:
+                                          if isinstance(entry, dict):
+                                              canon = json.dumps(
+                                                  {
+                                                      "category": str(entry.get("category") or ""),
+                                                      "pattern": str(entry.get("pattern") or ""),
+                                                      "flags": str(entry.get("flags") or ""),
+                                                  },
+                                                  sort_keys=True,
+                                              )
+                                              check_fp(f"bundle item #{idx} rule", norm_fp(canon))
+                          except Exception:
+                              pass
+          else:
+              if title.strip():
+                  check_fp("issue title", norm_fp(title, strip_num=True))
+              for h_idx, m in enumerate((HEADING_RE.match(ln) for ln in body.splitlines()), 1):
+                  if m:
+                      h_txt = m.group(2).strip()
+                      if h_txt.lower() != "structured bundle (for automated ci review)":
+                          check_fp(f"markdown heading (line {h_idx})", norm_fp(h_txt, strip_num=True))
+
+          if dup_matches:
+              dedup_note = (
+                  "Deduplication (normalized SHA-256 against `knowledge/` & `rules/`, matched text omitted):\n"
+                  + "\n".join(f"- {d}" for d in dup_matches[:20])
+              )
+          else:
+              dedup_note = "Deduplication: no normalized SHA-256 matches against existing `knowledge/` or `rules/` entries."
 
           if findings:
               add_lbl, rm_lbl = "security-flagged", "needs-security-review"
@@ -336,18 +588,18 @@ jobs:
                   "### Automated Security Gate: Flagged\n\n"
                   "Please review and clean the items below (matched values are intentionally omitted):\n\n"
                   + "\n".join(f"- {f}" for f in findings[:25])
-                  + f"\n\n{json_note}\n"
+                  + f"\n\n{json_note}\n\n{dedup_note}\n"
               )
           else:
               add_lbl, rm_lbl = "needs-security-review", "security-flagged"
               comment = (
                   "### Automated Security Gate: Passed\n\n"
-                  "Privacy, secret, Unicode, prompt-injection, URL allowlist, and Lean soundness checks passed.\n\n"
-                  f"{json_note}\n\n"
+                  "Privacy, secret, size cap (`<= 256 KiB`), Unicode, prompt-injection, URL allowlist, decoded JSON, and Lean soundness checks passed.\n\n"
+                  f"{json_note}\n\n{dedup_note}\n\n"
                   "_Next step: manual maintainer review before consolidating into the Cargo Pack. Nothing is auto-merged._\n"
               )
 
-          if repo and num:
+          if repo and num.isdigit():
               subprocess.run(
                   ["gh", "issue", "edit", num, "--repo", repo, "--add-label", add_lbl, "--remove-label", rm_lbl],
                   check=False,

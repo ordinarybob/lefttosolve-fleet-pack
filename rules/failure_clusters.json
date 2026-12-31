@@ -8,8 +8,8 @@
       "flags": "i"
     },
     {
-      "category": "open_conjecture_core",
-      "pattern": "open\\s+(?:problem|conjecture|core|question|case|branch)|remains\\s+open|leaves?\\s+[^\\n]{0,40}\\bopen\\b|still\\s+open|conjecture|unsolved|famous|research[\\s_-]*core|millennium|riemann|collatz|goldbach",
+      "category": "approach_barrier",
+      "pattern": "breaks_at|approach\\s+failed|barrier|needs\\s+new|open\\s+(?:problem|conjecture|core|question|case|branch)|remains\\s+open|leaves?\\s+[^\\n]{0,40}\\bopen\\b|still\\s+open|research[\\s_-]*core",
       "flags": "i"
     },
     {

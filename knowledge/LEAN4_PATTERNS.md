@@ -734,7 +734,7 @@ Worker l’s Erdős 288 R4 H1 proof derives a bound on `b` from the finite set o
 
 ### 70. Use kernel-cheap finite certificates inside COMPLETE proofs (`lts-fleet inline`)
 
-> **HARD GATE ACTIVE (`v0.5.1+`):** Do **NOT** create unclosed `(R + H1)` finite-prefix splits leaving an open conjecture in `H2`. Unclosed reductions earn **0 realized points** and `lts-fleet atomic-submit` (and the submitter daemons) now mechanically refuse them (`exit 2`, `PARTIAL_REDUCTION_REFUSED`, zero exceptions). Use the genuine Lean 4 kernel speedup techniques below **only inside full `proofs/<root>.lean` closures** (inlined via `lts-fleet inline`), or atomic bundles where **every** declared `H1..Hk` is proved together.
+> **DEGENERATE-SPLIT GATE ACTIVE:** Do **NOT** create trivial small-prefix peel-offs (e.g. proving `n ≤ 300` while leaving the unreduced tail in `H2`), single-hypothesis re-wraps, or tautological splits — `lts-fleet atomic-submit` mechanically refuses those (`exit 2`, `DEGENERATE_REDUCTION_REFUSED`). Use these Lean 4 kernel speedup techniques inside standalone `proofs/<root>.lean` closures (inlined via `lts-fleet inline`), complete atomic bundles, or genuine multi-lemma structural decompositions.
 
 1. Pick any auxiliary bound `N` so every witness lies below a square `B²`. Prove one soundness lemma `tp_sound` or `tp_iff`: trial division by every `d < B` decides primality below `B²`, via `Nat.minFac_sq_le_self`.
 2. State a `table : ∀ n < N+1, n = 0 ∨ ∃ witness < bound, <Bool checks>` and close it with `decide +kernel`. Derive the finite subgoal by unpacking `table` and applying the soundness lemma, then combine it with the proof of the remaining cases inside the same proof file.
@@ -749,10 +749,10 @@ Worker l’s Erdős 288 R4 H1 proof derives a bound on `b` from the finite set o
    - `Decidable` synthesis fails for a bounded `∀` with three chained implications. Conjoin the antecedents into one hypothesis.
    - `norm_num` primality certificates hit kernel deep recursion once a witness exceeds about `2·10^8`.
    - Never put `List.range (m / c)` inside a decided per-row predicate: it materializes the list for every row and hits RSS caps. Use a fuel-recursive search (`srch m q f := check m q || srch m (q+1) f`); 500 rows per chunk then decide in 15–30 s.
-6. **Direct closure & vetted target rules:**
-   - Prioritize vetted `FormalConjectures` roots (`lts-fleet discover --mode root`) and genuinely closable vetted trees where **every** leaf can be closed.
+6. **Direct closure & structural decomposition rules:**
+   - Prefer `lts-fleet inline` into a single `proofs/<root>.lean` whenever a full proof fits `<= 1,600 KiB`.
    - Do **NOT** close unvetted community (`mo-*`/`oeis-*`/`arxiv-*`/`mse-*`) targets via vacuous/misstated formalizations (`0` points in review).
-   - Do **NOT** submit threshold-on-threshold splits or open-conjecture prefix splits (`R + H1` leaving an unsolved `H2` tail).
+   - Do **NOT** submit degenerate threshold-on-threshold or small-prefix peel-off splits.
 
 ---
 

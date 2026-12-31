@@ -10,7 +10,7 @@
     "mo": {
       "label": "MathOverflow",
       "priority_hint": 0.0,
-      "notes": "Often contains research-level questions; verify no open conjecture core before committing deep compute."
+      "notes": "Verify statement faithfulness and prior attempt notes before deep proof work."
     },
     "mse": {
       "label": "Math Stack Exchange",
@@ -29,8 +29,8 @@
     },
     "erdos": {
       "label": "Erdos",
-      "priority_hint": -1.0,
-      "notes": "Check for open core statements or existing competing PRs before claiming."
+      "priority_hint": 0.0,
+      "notes": "Check prior attempt notes, open PRs, and existing tree frontiers before claiming."
     },
     "arxiv": {
       "label": "arXiv",

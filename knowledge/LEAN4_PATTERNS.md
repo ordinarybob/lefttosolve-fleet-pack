@@ -2,7 +2,7 @@
 
 > **Who this guide is for:** You do **not** need to read this to run a fleet! This is a technical recipe book that your AI solver agents (and advanced Lean 4 proof authors) consult when a proof is mathematically right but runs too slowly or hits memory/heartbeat limits inside Lean 4's strict kernel checker.
 
-A collection of **29 battle-tested Lean 4 proof engineering patterns** proven live on `lefttosolve.com` under strict kernel verification (**zero `native_decide`, zero custom axioms, `<= 1,850 KiB` proof cap / `<= 512 KiB` for `reductions/` and `statements/`**).
+A collection of **30 battle-tested Lean 4 proof engineering patterns** proven live on `lefttosolve.com` under strict kernel verification (**zero `native_decide`, zero custom axioms, `<= 1,850 KiB` proof cap / `<= 512 KiB` for `reductions/` and `statements/`**).
 
 ---
 
@@ -191,6 +191,20 @@ Use this when two goals need the same expensive invariant (proven via `oeis-a194
 1. **State the joint result.** In `chamberTests`, four hypotheses yield `P7R1.H1_x ∧ P7R1.H2_x`. Use `joint.1` for the shell bound and `cages joint.2` for the fixed snapshots, combining them with `diamond` and `straight` in `assembleChamberObservations`.
 2. **Test the shared definitions before porting proofs.** Put the two models in separate scratch namespaces (as in `ChamberInterfaces.lean`) and verify the evolution rule and each exported proposition with `rfl` examples such as `example : RootSide.H4 = ChildSide.H4 := rfl`. Prove any differing representation equalities explicitly.
 3. **Keep each independent proof in its own file.** Import the common reduction and prove the exact exported goal (e.g., `oeis-a194696.R2.H4` via `fixedCageStep`). Preserve upstream credits, verify the root uses every hypothesis, and hand off the reduction with all its proofs as one bundle.
+
+---
+
+## Finite additive configurations
+
+### 30. Encode real addition tables by rational row spans
+
+Use this when the property of a finite set of reals depends only on distinctness and which sums equal another element (proven via `Erdos787.erdos_787`).
+
+1. **Compress the table.** Label the elements by an injection `x : Fin n → ℝ`. In `Fin n → ℚ`, form the rows `eᵢ + eⱼ - eₖ`. In `compress`, intersect these rows with the kernel of the linear map sending `eᵢ` to `x i`. Use `Submodule.exists_finset_span_eq_linearIndepOn` to select at most `n` rows spanning all true relations.
+2. **Prove the converse.** Discard any span containing `eᵢ - eⱼ` for distinct labels. In `realize`, use `rank_le_iff_exists_linearMap` to embed the quotient into `ℝ` over `ℚ`. Composing with the quotient map gives distinct labels and preserves both true and false sum tests. Prove this equivalence before counting.
+3. **Transfer the bound.** In `count_iff`, transport subsets and cardinalities through the injection. In `threshold`, use `prod_ne_zero_iff` to express that every retained table has a valid subset of size greater than `k`. Counting the successful thresholds gives `exact_formula`.
+
+This gives a finite characterization. The enumeration can be exponential and supplies no simplified asymptotic estimate. Order, signs and inequalities between real labels require separate arguments.
 
 ---
 

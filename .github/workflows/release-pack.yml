@@ -11,6 +11,7 @@ jobs:
     uses: ./.github/workflows/security-gate.yml
     permissions:
       contents: read
+      issues: write
 
   static-lean-check:
     needs: security-gate

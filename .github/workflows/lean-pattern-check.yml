@@ -16,12 +16,12 @@ jobs:
     timeout-minutes: 15
     permissions: {}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
 
@@ -45,6 +45,9 @@ jobs:
           import time
           from pathlib import Path
 
+          MAX_ISSUE_BODY_BYTES = 262144
+          MAX_JSON_DECODE_DEPTH = 6
+          MAX_CARGO_ITEMS = 50
           MAX_SNIPPET_BYTES = 262144
           MAX_SNIPPETS = 50
           SNIPPET_TIMEOUT_S = 90
@@ -63,25 +66,70 @@ jobs:
               "builtin_initialize",
               "axiom",
               "unsafe",
+              "partial",
+              "opaque",
               "native_decide",
               "sorryAx",
+              "sorry",
+              "admit",
               "ofReduceBool",
+              "ofReduceNat",
               "trustCompiler",
               "skipKernelTC",
               "byAsSorry",
               "implemented_by",
+              "set_option",
           }
-          BLOCKED_ATTR_NAMES = {"extern", "implemented_by", "macro", "elab"}
+          BLOCKED_ATTR_NAMES = {
+              "extern",
+              "implemented_by",
+              "macro",
+              "elab",
+              "init",
+              "builtin_init",
+              "command_elab",
+              "term_elab",
+              "export",
+          }
           BLOCKED_HASH_CMDS = {"eval", "reduce", "exit"}
           BLOCKED_DOTTED = {
               ("Lean", ".", "ofReduceBool"),
+              ("Lean", ".", "ofReduceNat"),
               ("Lean", ".", "trustCompiler"),
               ("debug", ".", "skipKernelTC"),
               ("debug", ".", "byAsSorry"),
           }
+          BLOCKED_GUILLEMET_NAMES = {
+              "Lean.ofReduceBool",
+              "Lean.ofReduceNat",
+              "Lean.trustCompiler",
+              "debug.skipKernelTC",
+              "debug.byAsSorry",
+              "IO.FS",
+              "IO.Process",
+              "_root_.IO",
+              "_root_.System",
+          }
+          BLOCKED_IMPORT_ROOTS = {"Lean", "Lake"}
+          BLOCKED_OPEN_ROOTS = {"IO", "System", "Lean", "Lake"}
+          OPEN_STOP_WORDS = {
+              "in", "def", "theorem", "lemma", "abbrev", "example", "instance",
+              "structure", "class", "inductive", "namespace", "section", "end",
+              "variable", "universe", "import", "attribute", "open", "export",
+              "noncomputable", "private", "protected", "partial", "unsafe",
+              "axiom", "where", "by", "let", "have", "return", "do", "match", "if",
+          }
+          ALLOWED_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
+          DECL_INTRO_KEYWORDS = {"def", "theorem", "lemma", "abbrev"}
+          DECL_MODIFIERS = {"private", "protected", "noncomputable", "meta", "public"}
           IDENT_START = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_")
           IDENT_CONT = IDENT_START | set("0123456789'")
           HEX_CHARS = set("0123456789abcdefABCDEF")
+          PRINT_AXIOMS_NO_RE = re.compile(r"^'([^']+)' does not depend on any axioms\s*$")
+          PRINT_AXIOMS_YES_RE = re.compile(r"^'([^']+)' depends on axioms: \[(.*)\]\s*$")
+
+          def reject_json_constant(token: str) -> None:
+              raise ValueError(f"Disallowed JSON constant: {token}")
 
           def iter_fenced_blocks(text: str) -> list[tuple[str, str]]:
               blocks: list[tuple[str, str]] = []
@@ -121,6 +169,14 @@ jobs:
                       buf.append(raw)
               return blocks
 
+          def has_symlink_component(root: Path, rel: str) -> bool:
+              cur = root
+              for part in Path(rel).parts:
+                  cur = cur / part
+                  if cur.is_symlink():
+                      return True
+              return False
+
           def extract_changed_markdown_on_pr(base_ref: str) -> list[str]:
               root = Path(".").resolve()
               candidates: list[str] = []
@@ -134,19 +190,47 @@ jobs:
                       candidates = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
                       break
               if not candidates:
-                  default_md = root / "knowledge" / "LEAN4_PATTERNS.md"
-                  if default_md.is_file() and not default_md.is_symlink():
-                      return [default_md.read_text(encoding="utf-8", errors="replace")]
+                  default_rel = "knowledge/LEAN4_PATTERNS.md"
+                  if not has_symlink_component(root, default_rel):
+                      default_md = root / default_rel
+                      if default_md.is_file():
+                          return [default_md.read_text(encoding="utf-8", errors="replace")]
                   return []
               texts: list[str] = []
               for rel in sorted(set(candidates)):
-                  fp = (root / rel).resolve()
-                  if fp.is_symlink() or not fp.is_file() or root not in fp.parents:
+                  if rel.startswith("/") or "\\" in rel or ".." in rel.split("/"):
+                      continue
+                  if has_symlink_component(root, rel):
+                      continue
+                  raw_path = root / rel
+                  fp = raw_path.resolve()
+                  if not fp.is_file() or root not in fp.parents:
                       continue
                   if fp.suffix.lower() != ".md":
                       continue
                   texts.append(fp.read_text(encoding="utf-8", errors="replace"))
               return texts
+
+          def extract_issue_markdown_docs(issue_body: str) -> tuple[list[str], str | None]:
+              docs = [issue_body]
+              json_blocks = [content for lang, content in iter_fenced_blocks(issue_body) if lang == "json"]
+              for raw_block in reversed(json_blocks):
+                  try:
+                      decoded = json.loads(raw_block, parse_constant=reject_json_constant)
+                  except Exception:
+                      return [], "invalid_bundle_json"
+                  if isinstance(decoded, dict) and type(decoded.get("schema_version")) is int and decoded.get("schema_version") == 1:
+                      items = decoded.get("items")
+                      if not isinstance(items, list) or len(items) > MAX_CARGO_ITEMS:
+                          return [], "invalid_bundle_json"
+                      for item in items:
+                          if not isinstance(item, dict):
+                              continue
+                          content = item.get("content")
+                          if isinstance(content, str) and content.strip():
+                              docs.append(content)
+                      break
+              return docs, None
 
           def _is_ident_prev_char(ch: str) -> bool:
               return ch in IDENT_CONT or ch == "»"
@@ -156,6 +240,8 @@ jobs:
               n = len(src)
               i = 0
               line_start = True
+              # Explicit stack for Lean 4 interpolated strings (s!"...", m!"...", f!"...", <ident>!"...").
+              interp_stack: list[int] = []
               while i < n:
                   ch = src[i]
                   if ch in " \t\r":
@@ -189,12 +275,52 @@ jobs:
                       if depth != 0:
                           return [], "unclosed_literal_or_comment"
                       continue
-                  # Raw string literal r#"..."# (with >= 0 hashes)
+                  # Close interpolation expression '}' and resume literal tail of interpolated string.
+                  if ch == "}" and interp_stack:
+                      interp_stack[-1] -= 1
+                      if interp_stack[-1] == 0:
+                          interp_stack.pop()
+                          tokens.append(("sym", "}", i, i + 1))
+                          i += 1
+                          closed = False
+                          while i < n:
+                              c = src[i]
+                              if c == "\\":
+                                  i += 2
+                                  continue
+                              if c == "{":
+                                  interp_stack.append(1)
+                                  tokens.append(("sym", "{", i, i + 1))
+                                  i += 1
+                                  closed = True
+                                  break
+                              if c == '"':
+                                  i += 1
+                                  closed = True
+                                  break
+                              if c == "\n":
+                                  line_start = True
+                              i += 1
+                          if not closed:
+                              return [], "unclosed_literal_or_comment"
+                          line_start = False
+                          continue
+                      tokens.append(("sym", "}", i, i + 1))
+                      line_start = False
+                      i += 1
+                      continue
+                  if ch == "{" and interp_stack:
+                      interp_stack[-1] += 1
+                      tokens.append(("sym", "{", i, i + 1))
+                      line_start = False
+                      i += 1
+                      continue
+                  # Raw string literal r#+"..."#+ (hashes >= 1; bare r"..." is ident + escaped string)
                   if ch == "r" and (i == 0 or not _is_ident_prev_char(src[i - 1])):
                       j = i + 1
                       while j < n and src[j] == "#":
                           j += 1
-                      if j < n and src[j] == '"' and j > i + 1:
+                      if j > i + 1 and j < n and src[j] == '"':
                           hashes = j - (i + 1)
                           end_delim = '"' + ("#" * hashes)
                           close_pos = src.find(end_delim, j + 1)
@@ -205,6 +331,33 @@ jobs:
                           line_start = False
                           i = end
                           continue
+                  # Interpolated string prefix <ident>!"..." (e.g. s!"...", m!"...", f!"...")
+                  if ch == "!" and i + 1 < n and src[i + 1] == '"' and tokens and tokens[-1][0] in ("ident", "ident_bol"):
+                      tokens.append(("str", "<ISTR>", i, i + 2))
+                      i += 2
+                      closed = False
+                      while i < n:
+                          c = src[i]
+                          if c == "\\":
+                              i += 2
+                              continue
+                          if c == "{":
+                              interp_stack.append(1)
+                              tokens.append(("sym", "{", i, i + 1))
+                              i += 1
+                              closed = True
+                              break
+                          if c == '"':
+                              i += 1
+                              closed = True
+                              break
+                          if c == "\n":
+                              line_start = True
+                          i += 1
+                      if not closed:
+                          return [], "unclosed_literal_or_comment"
+                      line_start = False
+                      continue
                   # Double-quoted string literal
                   if ch == '"':
                       start = i
@@ -219,13 +372,15 @@ jobs:
                               i += 1
                               closed = True
                               break
+                          if c == "\n":
+                              line_start = True
                           i += 1
                       if not closed:
                           return [], "unclosed_literal_or_comment"
                       tokens.append(("str", "<STR>", start, i))
                       line_start = False
                       continue
-                  # Char literal (handles '"', '\'', '\\', '\uXXXX', '\u{...}', etc.)
+                  # Char literal
                   if ch == "'" and (i == 0 or not _is_ident_prev_char(src[i - 1])):
                       start = i
                       j = i + 1
@@ -289,11 +444,27 @@ jobs:
                       tokens.append((kind, word, start, i))
                       line_start = False
                       continue
-                  # Punctuation / single symbol
                   tokens.append(("sym", ch, i, i + 1))
                   line_start = False
                   i += 1
+              if interp_stack:
+                  return [], "unclosed_literal_or_comment"
               return tokens, None
+
+          def _check_attr_bracket(tokens: list[tuple[str, str, int, int]], start_idx: int) -> bool:
+              m = len(tokens)
+              depth = 1
+              j = start_idx
+              while j < m and depth > 0:
+                  tk, tv, _, _ = tokens[j]
+                  if tk == "sym" and tv == "[":
+                      depth += 1
+                  elif tk == "sym" and tv == "]":
+                      depth -= 1
+                  elif tk in ("ident", "ident_bol") and (tv in BLOCKED_ATTR_NAMES or tv in BLOCKED_KEYWORDS):
+                      return False
+                  j += 1
+              return depth == 0
 
           def check_lean_tokens(tokens: list[tuple[str, str, int, int]]) -> str | None:
               m = len(tokens)
@@ -301,76 +472,198 @@ jobs:
               while i < m:
                   kind, val, _, _ = tokens[i]
                   if kind in ("ident", "ident_bol"):
-                      if val in BLOCKED_KEYWORDS:
+                      if val in BLOCKED_KEYWORDS or val in BLOCKED_GUILLEMET_NAMES:
                           return "banned_syntax"
-                      if val == "IO" and i + 1 < m and tokens[i + 1][1] == ".":
+                      if val == "import":
+                          j = i + 1
+                          if j < m and tokens[j][1] == "all":
+                              j += 1
+                          if j < m:
+                              mod0 = tokens[j][1]
+                              if mod0 in BLOCKED_IMPORT_ROOTS or mod0.startswith(("Lean.", "Lake.", "Init.System")):
+                                  return "banned_syntax"
+                              if (
+                                  mod0 == "Init"
+                                  and j + 2 < m
+                                  and tokens[j + 1][1] == "."
+                                  and tokens[j + 2][1] == "System"
+                              ):
+                                  return "banned_syntax"
+                      if val in ("IO", "System", "Lean", "Lake") and i + 1 < m and tokens[i + 1][1] == ".":
                           return "banned_syntax"
-                      if val == "open" and i + 1 < m and tokens[i + 1][1] == "IO":
+                      if val == "_root_" and i + 2 < m and tokens[i + 1][1] == "." and tokens[i + 2][1] in BLOCKED_OPEN_ROOTS:
                           return "banned_syntax"
+                      if val == "open":
+                          j = i + 1
+                          while j < m:
+                              tk, tv, _, _ = tokens[j]
+                              if tk == "sym" and tv in (";", "#", "@"):
+                                  break
+                              if tk in ("ident", "ident_bol"):
+                                  if tv in OPEN_STOP_WORDS:
+                                      break
+                                  if tv in BLOCKED_OPEN_ROOTS or tv.startswith(("Lean.", "Lake.", "IO.", "System.", "Init.System")):
+                                      return "banned_syntax"
+                                  if tv == "Init" and j + 2 < m and tokens[j + 1][1] == "." and tokens[j + 2][1] == "System":
+                                      return "banned_syntax"
+                              j += 1
+                      if val == "attribute" and i + 1 < m and tokens[i + 1][0] == "sym" and tokens[i + 1][1] == "[":
+                          if not _check_attr_bracket(tokens, i + 2):
+                              return "banned_syntax"
                   if kind == "sym" and val == "#" and i + 1 < m and tokens[i + 1][1] in BLOCKED_HASH_CMDS:
                       return "banned_syntax"
                   if i + 2 < m and (val, tokens[i + 1][1], tokens[i + 2][1]) in BLOCKED_DOTTED:
                       return "banned_syntax"
                   if kind == "sym" and val == "@" and i + 1 < m and tokens[i + 1][1] == "[":
-                      depth = 1
-                      j = i + 2
-                      while j < m and depth > 0:
-                          tk, tv, _, _ = tokens[j]
-                          if tk == "sym" and tv == "[":
-                              depth += 1
-                          elif tk == "sym" and tv == "]":
-                              depth -= 1
-                          elif tk in ("ident", "ident_bol") and tv in BLOCKED_ATTR_NAMES:
-                              return "banned_syntax"
-                          j += 1
-                      if depth != 0:
+                      if not _check_attr_bracket(tokens, i + 2):
                           return "banned_syntax"
                   i += 1
               return None
 
-          def rewrite_examples_for_axiom_check(src: str, tokens: list[tuple[str, str, int, int]]) -> str:
-              replacements: list[tuple[int, int, str]] = []
-              ex_idx = 0
-              for kind, val, start, end in tokens:
-                  if kind == "ident_bol" and val == "example":
-                      ex_idx += 1
-                      replacements.append((start, end, f"private noncomputable def __pack_example_{ex_idx}__"))
-              if not replacements:
-                  return src
-              out = []
-              pos = 0
-              for start, end, rep in replacements:
-                  out.append(src[pos:start])
-                  out.append(rep)
-                  pos = end
-              out.append(src[pos:])
-              return "".join(out)
+          def _skip_bracket_span(tokens: list[tuple[str, str, int, int]], open_idx: int) -> int:
+              m = len(tokens)
+              depth = 1
+              j = open_idx + 1
+              while j < m and depth > 0:
+                  if tokens[j][0] == "sym" and tokens[j][1] == "[":
+                      depth += 1
+                  elif tokens[j][0] == "sym" and tokens[j][1] == "]":
+                      depth -= 1
+                  j += 1
+              return j
 
-          def build_axiom_check_source(code: str, tokens: list[tuple[str, str, int, int]], nonce: str) -> str:
-              rewritten = rewrite_examples_for_axiom_check(code.rstrip(), tokens)
-              sentinel = f"__PACK_AXIOM_OK_{nonce}__"
-              footer = (
-                  "\n\nopen _root_.Lean _root_.Lean.Elab _root_.Lean.Elab.Command in\n"
-                  "run_cmd do\n"
-                  "  let env ← _root_.Lean.getEnv\n"
-                  "  let allowed : _root_.List _root_.Lean.Name := [\n"
-                  '    _root_.Lean.Name.mkStr1 "propext",\n'
-                  '    _root_.Lean.Name.mkStr2 "Classical" "choice",\n'
-                  '    _root_.Lean.Name.mkStr2 "Quot" "sound"\n'
-                  "  ]\n"
-                  "  for (declName, _) in env.constants.map₂.toList do\n"
-                  "    let axs ← _root_.Lean.Elab.Command.liftCoreM (_root_.Lean.collectAxioms declName)\n"
-                  "    for ax in axs do\n"
-                  "      if !allowed.contains ax then\n"
-                  "        throwError \"disallowed axiom\"\n"
-                  f'  _root_.IO.println "{sentinel}"\n'
-              )
-              return "import Lean\n" + rewritten + footer
+          def prepare_axiom_check_source(src: str, tokens: list[tuple[str, str, int, int]]) -> tuple[str, list[str]]:
+              """Rewrite `example` / `private` decls (incl. attributed and semicolon-separated) without `import Lean`."""
+              replacements: list[tuple[int, int, str]] = []
+              decl_names: list[str] = []
+              scope_stack: list[tuple[str, str]] = []
+              ns_stack: list[str] = []
+              ex_idx = 0
+              m = len(tokens)
+              i = 0
+              prev_semi = False
+              while i < m:
+                  kind, val, start, end = tokens[i]
+                  if kind == "sym" and val == ";":
+                      prev_semi = True
+                      i += 1
+                      continue
+                  at_bol = (i == 0) or ("\n" in src[tokens[i - 1][3]:start])
+                  at_decl_start = (kind == "ident_bol") or at_bol or prev_semi
+                  prev_semi = False
+                  if not at_decl_start:
+                      i += 1
+                      continue
+                  if val == "namespace" and i + 1 < m and tokens[i + 1][0] in ("ident", "ident_bol"):
+                      ns_name = tokens[i + 1][1]
+                      scope_stack.append(("ns", ns_name))
+                      ns_stack.append(ns_name)
+                      i += 2
+                      continue
+                  if val == "section":
+                      sec_name = tokens[i + 1][1] if (i + 1 < m and tokens[i + 1][0] in ("ident", "ident_bol") and tokens[i + 1][1] not in DECL_MODIFIERS and tokens[i + 1][1] not in DECL_INTRO_KEYWORDS) else ""
+                      scope_stack.append(("sec", sec_name))
+                      i += 2 if sec_name else 1
+                      continue
+                  if val == "end":
+                      if scope_stack:
+                          skind, _ = scope_stack.pop()
+                          if skind == "ns" and ns_stack:
+                              ns_stack.pop()
+                      i += 1
+                      continue
+                  # Consume leading `@[...]`, `attribute [...]`, and modifiers in any order before a decl keyword.
+                  j = i
+                  private_span: tuple[int, int] | None = None
+                  consumed_prefix = False
+                  while j < m:
+                      tk, tv, ts, te = tokens[j]
+                      if tk == "sym" and tv == "@" and j + 1 < m and tokens[j + 1][0] == "sym" and tokens[j + 1][1] == "[":
+                          j = _skip_bracket_span(tokens, j + 1)
+                          consumed_prefix = True
+                          continue
+                      if tk in ("ident", "ident_bol") and tv == "attribute" and j + 1 < m and tokens[j + 1][0] == "sym" and tokens[j + 1][1] == "[":
+                          j = _skip_bracket_span(tokens, j + 1)
+                          consumed_prefix = True
+                          continue
+                      if tk in ("ident", "ident_bol") and tv in DECL_MODIFIERS:
+                          if tv == "private":
+                              private_span = (ts, te)
+                          j += 1
+                          consumed_prefix = True
+                          continue
+                      break
+                  if j < m and (consumed_prefix or val in DECL_INTRO_KEYWORDS or val == "example"):
+                      kw = tokens[j][1]
+                      if kw == "example":
+                          ex_idx += 1
+                          ex_name = f"__pack_example_{ex_idx}__"
+                          if private_span is not None:
+                              replacements.append((private_span[0], private_span[1], ""))
+                          replacements.append((tokens[j][2], tokens[j][3], f"noncomputable def {ex_name}"))
+                          decl_names.append(".".join((*ns_stack, ex_name)))
+                          i = j + 1
+                          continue
+                      if kw in DECL_INTRO_KEYWORDS and j + 1 < m and tokens[j + 1][0] in ("ident", "ident_bol"):
+                          raw_name = tokens[j + 1][1]
+                          if private_span is not None:
+                              replacements.append((private_span[0], private_span[1], ""))
+                          decl_names.append(".".join((*ns_stack, raw_name)))
+                          i = j + 2
+                          continue
+                      if consumed_prefix:
+                          i = j
+                          continue
+                  i += 1
+
+              if not replacements:
+                  rewritten = src.rstrip()
+              else:
+                  replacements.sort(key=lambda r: r[0])
+                  parts: list[str] = []
+                  pos = 0
+                  for s, e, rep in replacements:
+                      if s < pos:
+                          continue
+                      parts.append(src[pos:s])
+                      parts.append(rep)
+                      pos = e
+                  parts.append(src[pos:])
+                  rewritten = "".join(parts).rstrip()
+
+              if not decl_names:
+                  return rewritten + "\n", []
+              # Do NOT prepend `import Lean` or emit `run_cmd` / `IO` into untrusted code.
+              footer = "\n" + "\n".join(f"#print axioms {nm}" for nm in decl_names) + "\n"
+              return rewritten + footer, decl_names
+
+          def check_printed_axioms(output: str, expected_decls: list[str]) -> str | None:
+              seen: set[str] = set()
+              for line in output.splitlines():
+                  ln = line.strip()
+                  m_no = PRINT_AXIOMS_NO_RE.match(ln)
+                  if m_no:
+                      seen.add(m_no.group(1))
+                      continue
+                  m_yes = PRINT_AXIOMS_YES_RE.match(ln)
+                  if m_yes:
+                      seen.add(m_yes.group(1))
+                      raw_axs = [a.strip() for a in m_yes.group(2).split(",") if a.strip()]
+                      for ax in raw_axs:
+                          if ax == "sorryAx":
+                              return "uses_sorry"
+                          if ax not in ALLOWED_AXIOMS:
+                              return "disallowed_axiom"
+              if not expected_decls:
+                  return None
+              if any(nm not in seen for nm in expected_decls):
+                  return "axiom_check_error"
+              return None
 
           def prepare_docker_image(raw_image: str) -> tuple[str | None, bool]:
               image = raw_image.strip()
               if not image:
-                  return None, False
+                  return None, True
               if not PINNED_IMAGE_RE.match(image):
                   return None, True
               if not shutil.which("docker"):
@@ -456,7 +749,7 @@ jobs:
               if docker_image is None:
                   return {
                       "index": idx,
-                      "status": "skip",
+                      "status": "fail",
                       "elapsed_sec": round(time.monotonic() - start, 2),
                       "reason_code": "docker_sandbox_unavailable",
                   }
@@ -493,10 +786,16 @@ jobs:
                           "reason_code": "uses_sorry",
                       }
 
-                  nonce = secrets.token_hex(16)
-                  sentinel = f"__PACK_AXIOM_OK_{nonce}__"
+                  ax_src, decl_names = prepare_axiom_check_source(code, tokens)
+                  if not decl_names:
+                      return {
+                          "index": idx,
+                          "status": "pass",
+                          "elapsed_sec": round(time.monotonic() - start, 2),
+                          "reason_code": "ok",
+                      }
+
                   ax_file = work_dir / "CheckAxioms.lean"
-                  ax_src = build_axiom_check_source(code, tokens, nonce)
                   ax_file.write_text(ax_src, encoding="utf-8")
                   os.chmod(ax_file, 0o644)
                   try:
@@ -516,19 +815,20 @@ jobs:
                           "elapsed_sec": round(time.monotonic() - start, 2),
                           "reason_code": "uses_sorry",
                       }
-                  if "disallowed axiom" in ax_combined:
-                      return {
-                          "index": idx,
-                          "status": "fail",
-                          "elapsed_sec": round(time.monotonic() - start, 2),
-                          "reason_code": "disallowed_axiom",
-                      }
-                  if ax_rc != 0 or sentinel not in ax_out:
+                  if ax_rc != 0:
                       return {
                           "index": idx,
                           "status": "fail",
                           "elapsed_sec": round(time.monotonic() - start, 2),
                           "reason_code": "axiom_check_error",
+                      }
+                  ax_err_code = check_printed_axioms(ax_out, decl_names)
+                  if ax_err_code is not None:
+                      return {
+                          "index": idx,
+                          "status": "fail",
+                          "elapsed_sec": round(time.monotonic() - start, 2),
+                          "reason_code": ax_err_code,
                       }
                   return {
                       "index": idx,
@@ -549,7 +849,44 @@ jobs:
           if event_name == "pull_request":
               md_docs = extract_changed_markdown_on_pr(pr_base_ref)
           else:
-              md_docs = [os.environ.get("ISSUE_BODY", "")]
+              raw_issue_body = os.environ.get("ISSUE_BODY", "")
+              if len(raw_issue_body.encode("utf-8", errors="replace")) > MAX_ISSUE_BODY_BYTES:
+                  write_result(
+                      result_path,
+                      {
+                          "ok": False,
+                          "mode": "input_rejected",
+                          "blocks": [
+                              {
+                                  "index": 0,
+                                  "status": "fail",
+                                  "elapsed_sec": 0.0,
+                                  "reason_code": "issue_too_large",
+                              }
+                          ],
+                      },
+                  )
+                  print("Issue body exceeded MAX_ISSUE_BODY_BYTES.")
+                  sys.exit(1)
+              md_docs, bundle_err = extract_issue_markdown_docs(raw_issue_body)
+              if bundle_err is not None:
+                  write_result(
+                      result_path,
+                      {
+                          "ok": False,
+                          "mode": "input_rejected",
+                          "blocks": [
+                              {
+                                  "index": 0,
+                                  "status": "fail",
+                                  "elapsed_sec": 0.0,
+                                  "reason_code": bundle_err,
+                              }
+                          ],
+                      },
+                  )
+                  print("Issue JSON bundle failed validation before Lean extraction.")
+                  sys.exit(1)
 
           snippets: list[str] = []
           for doc in md_docs:
@@ -581,7 +918,7 @@ jobs:
                   result_path,
                   {
                       "ok": False,
-                      "mode": "docker_sandbox_unavailable",
+                      "mode": "input_rejected",
                       "blocks": [
                           {
                               "index": 0,
@@ -599,7 +936,7 @@ jobs:
           mode = "docker" if docker_image is not None else "docker_sandbox_unavailable"
           blocks = [verify_snippet(i, snip, docker_image) for i, snip in enumerate(snippets, 1)]
           has_failures = any(b["status"] == "fail" for b in blocks)
-          ok = (not has_failures) and (not misconfigured_or_failed)
+          ok = (docker_image is not None) and (not has_failures) and (not misconfigured_or_failed)
           write_result(result_path, {"ok": ok, "mode": mode, "blocks": blocks})
           print(f"Completed Lean pattern check: mode={mode}, ok={ok}, blocks={len(blocks)}.")
           if not ok:
@@ -608,7 +945,7 @@ jobs:
 
       - name: Upload sanitized check result artifact
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: lean-pattern-check-result
           path: ${{ runner.temp }}/lean-check-result.json
@@ -623,13 +960,13 @@ jobs:
     permissions:
       issues: write
     steps:
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         with:
           python-version: "3.12"
 
       - name: Download sanitized check result artifact
         continue-on-error: true
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: lean-pattern-check-result
           path: ${{ runner.temp }}/lean-check-artifact
@@ -649,21 +986,23 @@ jobs:
           import sys
           from pathlib import Path
 
-          ALLOWED_MODES = {"docker", "docker_sandbox_unavailable", "no_snippets"}
+          ALLOWED_MODES = {"docker", "docker_sandbox_unavailable", "no_snippets", "input_rejected"}
           ALLOWED_STATUSES = {"pass", "fail", "skip"}
           REASON_MESSAGES = {
               "ok": "Compiled and passed environment axiom check.",
               "no_snippets": "No fenced Lean code blocks found.",
-              "docker_sandbox_unavailable": "Skipped: pinned Docker sandbox unavailable.",
+              "docker_sandbox_unavailable": "Failed closed: pinned Docker sandbox unavailable or unconfigured.",
+              "issue_too_large": "Rejected: issue body exceeded 256 KiB cap.",
+              "invalid_bundle_json": "Rejected: structured JSON bundle failed validation.",
               "snippet_too_large": "Rejected: snippet exceeded 256 KiB cap.",
-              "banned_syntax": "Rejected: blocked Lean command, tactic, or modifier.",
+              "banned_syntax": "Rejected: blocked Lean command, tactic, import, or modifier.",
               "unclosed_literal_or_comment": "Rejected: unclosed string, char, identifier, or block comment.",
               "compile_error": "Lean compilation failed inside sandbox.",
               "timeout": "Lean compilation timed out.",
               "uses_sorry": "Rejected: declaration uses sorry.",
               "disallowed_axiom": "Rejected: disallowed axiom detected.",
-              "axiom_check_error": "Environment axiom verification failed.",
-              "axiom_check_timeout": "Environment axiom verification timed out.",
+              "axiom_check_error": "Axiom verification failed.",
+              "axiom_check_timeout": "Axiom verification timed out.",
               "too_many_snippets": "Rejected: exceeded maximum snippet count.",
           }
 
@@ -689,11 +1028,11 @@ jobs:
                   status = b["status"]
                   elapsed = b["elapsed_sec"]
                   code = b["reason_code"]
-                  if isinstance(idx, bool) or not isinstance(idx, int) or idx < 0 or idx > 10000:
+                  if type(idx) is not int or idx < 0 or idx > 10000:
                       raise ValueError("Invalid block index")
                   if not isinstance(status, str) or status not in ALLOWED_STATUSES:
                       raise ValueError("Invalid block status")
-                  if isinstance(elapsed, bool) or not isinstance(elapsed, (int, float)) or not math.isfinite(elapsed) or elapsed < 0 or elapsed > 86400:
+                  if type(elapsed) not in (int, float) or not math.isfinite(elapsed) or elapsed < 0 or elapsed > 86400:
                       raise ValueError("Invalid elapsed_sec")
                   if not isinstance(code, str) or code not in REASON_MESSAGES:
                       raise ValueError("Invalid reason_code")

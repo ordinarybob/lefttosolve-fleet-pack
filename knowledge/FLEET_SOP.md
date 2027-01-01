@@ -25,7 +25,7 @@
 3. **Single-System Resource Safety, 1 Compile Per Worker & Search Offload Caps:**
    - Always compile via `lts-fleet compile` (never spawn uncapped parallel `lake env lean` processes). Run **at most 1 interactive `lts-fleet compile` at a time per worker** (mechanically serialized per worker across local, SSH, and HTTP compile workers, with shipping-lane slot reservation so verified-proof submissions are never starved by exploratory compiles). `CompileSlotGate` checks live OS available RAM against the configured aggressiveness profile (`quiet` | `balanced` | `max` — **local PC checking only; never throttles remote compile nodes**), enforces `-j` / `-M` / OS priority caps automatically, and derives compile, verify, and orphan RSS caps from `resources.lean_memory_mb`. Automated parity checks compare configured `resources.lean_memory_mb` against the hardcoded `16384` MB CI ceiling (keep `< 12 GB` peak verification RSS as a manual headroom target).
    - **Local heavy-search CPU/RAM offload cap:** Cap local search threads (`<= 4` threads) and container sizes (`if len(state) > 50000: raise MemoryError(...)`), or offload heavy searches to a remote compute node under explicit RAM and timeout limits.
-   - **Windows note:** Never rely on the Microsoft Store MSIX `WindowsApps\python.exe` alias for cancellable search scripts — killed parent shells can leave MSIX Python children running as orphans. Use a standard/uv Python install and optionally run `extras/windows/local_orphan_guard.ps1`.
+   - **Windows note:** Never rely on the Microsoft Store MSIX `WindowsApps\python.exe` alias for cancellable search scripts — killed parent shells can leave MSIX Python children running as orphans. Use a standard/uv Python install and optionally run `extras/windows/local_orphan_guard.ps1` (guards rooted `.py` script launches only, not relative launches or inline `-c` invocations).
 4. **Cloudflare & `/api/pending` API Hygiene:**
    - Prefer `curl` over bare Python `urllib` when querying `lefttosolve.com` directly.
    - Preserve literal commas in `/api/pending?view=earliest&paths=...` (encoding `,` to `%2C` returns HTTP 400). `lts-fleet` handles this automatically (plus shared `Retry-After` backoff and short-TTL caching).
@@ -41,21 +41,22 @@
 | `2` | `RC_ALREADY_CLAIMED` | Locked by another worker (or lock vanished/errored during renewal) |
 | `3` | `RC_SIBLING_DUPLICATE` | Already queued in a sibling batch or submitter handoff |
 | `4` | `RC_ALREADY_TAKEN_REMOTE` | Already merged upstream, taken/pending remotely, or reported solved elsewhere |
-| `5` | `RC_TIER3_BLOCKED` | Matches non-math / poison-pill filter or explicit operator `discovery.exclude_keywords` (unless `--allow-tier3`) |
+| `5` | `RC_TIER3_BLOCKED` | Matches explicit operator `discovery.exclude_keywords` or an active exact-scoped `safety_triggers` block (unless `--allow-tier3`) |
 | `6` | `RC_SKIP_LISTED` | Objective defect in `claims/skip_targets.jsonl` OR active attempt-note cooldown in `claims/attempt_notes.jsonl` (unless `--force-skip` or helper-bearing rescue exists) |
 | `7` | `RC_DEEP_SPAM_BLOCKED` | Reduction depth `>= discovery.block_depth_gte` (default `4`, unless `--allow-deep` or near-closure tree) |
 | `8` | `RC_PARALLEL_SIBLING` | Parallel reduction branch collision (`P.Rm.Hj` vs `P.Rn.Hi`, unless `--allow-overlap`) |
 | `9` | `RC_PAUSED` | `PAUSED.flag`, `PROJECT_PAUSED.flag`, `BLOCKED_EXTERNAL.flag`, or active worker cooldown |
 | `10` | `RC_MAX_CLAIMS` | Worker already holds the maximum active claim lock (`1`) |
-| `11` | `RC_SKIP_TRANSIENT` | `claim skip` refused a transient/non-math reason (unless `--allow-transient`) |
+| `11` | `RC_SKIP_TRANSIENT` | `claim skip` refused a transient, non-defect, or non-objective reason (unless `--allow-transient`) |
 
 ---
 
 ## 1. Target Selection, Objective Filtering & Continuity
 
-> **Core Principle:** There are no subjective "quick-win" vs. "hopeless" categories. Problems are solved or unsolved; the queue orders work objectively to maximize cumulative verified progress and tree closures.
+> **Core Principle:** Every problem is either solved or unsolved. The queue orders work objectively to maximize cumulative verified progress and tree closures — never by subjective difficulty labels.
 
-- **No Subjective Exclusions:** Valid mathematical problems are never hidden by fame, conjecture keywords, or raw difficulty scores. Only non-math / poison-pill targets (plus any explicit operator-configured `discovery.exclude_keywords`) are blocked by default.
+- **No Subjective Exclusions:** Valid mathematical problems are never hidden by fame or raw difficulty scores. Only active exact-scoped `safety_triggers` blocks (plus any explicit operator-configured `discovery.exclude_keywords`) block targets by default.
+- **Scoped `safety_triggers`:** Workspace `pack/rules/safety_triggers.json` (Cargo-Pack-managed metadata-only baseline; `rules/safety_triggers.json` in the Cargo Pack repo) and `claims/safety_triggers.jsonl` (local append log) apply temporary exact `(target_id, harness, model)` blocks triggered **only** by `>= 2` independent API-level refusals — never solver prose or topic keywords. Entries on `"default"` model aliases carry a mandatory `1..30`-day TTL (default `30` days). Auto-widening to `root_statement` triggers only after `>= 2` distinct targets under the same root trigger on the same `(harness, model)`. Pass `--allow-tier3` to override explicitly.
 - **`steps_paused` Behavior:** When `/api/desk/next` reports `steps_paused`, only optional server desk leases are paused. Both `tree` and `root` queues remain live and submittable lease-free via `lts-fleet claim` and `lts-fleet stage` (without `--lease`). Reduced roots remain visible in `root` queue behind unsplit roots.
 - **Helper-Bearing Rescue Checkpoints (ON by Default):** `include_rescues: true` surfaces open `claims/rescue/` bundles that contain at least 1 verified compiled helper lemma (`proven_helper_count >= 1`) so teams build directly on proven Lean progress. Helper-bearing rescues bypass attempt-note cooldowns automatically.
 - **Priority Ordering (Overseer-Steered via `claims/strategy.json`):**
@@ -85,7 +86,7 @@ Before writing production Lean code:
 
 ---
 
-## 3. Fast Lean Authoring & Compilation Loop (Hard Cap: 20 Minutes; 35m for `>= 30 pt` Tree Closers)
+## 3. Fast Lean Authoring & Compilation Loop (Hard Cap: 20 Minutes)
 
 1. **Check Mathlib Signatures & Reuse Sibling Generators First:**
    - Before writing a bespoke Python/C++/Lean generator for a structured family, check sibling workspaces read-only for an existing verified generator; copy it into your `scratch/` and run your disjoint claimed leaves.
@@ -100,11 +101,17 @@ Before writing production Lean code:
    - Fix all diagnostics from one pass together before recompiling.
    - **Remote compile timeouts:** Exit `75` with zero Lean runtime gives no proof verdict. Match worker, filename, and timestamp against `claims/events.jsonl` before retrying, and never skip a target over a transient exit `75`.
    - Before emitting a large generated batch (20+ files), run a 5-second `sorry`-stubbed template typecheck in `scratch/` (Pattern 24), and cap individual leaf complexity for `~90–150s` CI-safe verification (Pattern 23).
-   - Consult [`docs/LEAN4_PATTERNS.md`](LEAN4_PATTERNS.md) (Cargo-Pack-managed baseline) and `docs/LOCAL_PATTERNS.md` (if present — local workspace harvests).
+   - Consult [`docs/LEAN4_PATTERNS.md`](LEAN4_PATTERNS.md) and [`docs/ANTI_PATTERNS.md`](ANTI_PATTERNS.md) (Cargo-Pack-managed baselines; `lts://docs/anti-patterns` serves managed + local), plus `docs/LOCAL_PATTERNS.md` and `docs/LOCAL_ANTI_PATTERNS.md` (if present — local workspace addenda).
 4. **Pivot, Preserve Progress & Document Barriers:**
-   - If errors fail to decrease across **3 compile passes**, or wall time hits `overseer.claim_warn_minutes` (default **20 minutes**; 35m for `>= 30 pt` tree closers) without convergence, stop churning and hand off cleanly:
-     - **`>= 1` compiled non-trivial helper lemma:** run `lts-fleet release --worker <x> --problem <id> --rescue` with concise `breaks_at` / salvage notes so the next agent continues from verified Lean code.
+   - If errors fail to decrease across **3 compile passes**, or wall time hits `overseer.claim_warn_minutes` (default **20 minutes**) without convergence, stop churning and hand off cleanly:
+     - **`>= 1` compiled non-trivial helper lemma:** run `lts-fleet claim release --worker <x> --problem <id> --rescue --reason "<approach>; breaks_at: <step>; salvage: <facts>"` so the next agent continues from verified Lean code.
      - **No compiled helper lemma yet:** run `lts-fleet claim release --worker <x> --problem <id> --reason "<approach>; breaks_at: <step>; salvage: <facts>"` (lands in `attempt_notes.jsonl` with a progressive cooldown, or `skip_targets.jsonl` if objectively defective).
+
+### Systemic Wedge Mode (`claims/wedges/<pid>.jsonl`)
+When work stalls broadly or a target accumulates repeated barriers, run a bounded 3-step asynchronous dossier via `lts-fleet wedge ...` (`status`, `detect`, `open`, `recon`, `synthesize`, `outcome`) or MCP `fleet_wedge_action` — **zero live chat rooms**:
+- **Step A (trigger):** Automatic wake requires **both** pool gridlock (`>= 3` idle, zero-compile, or cycling workers) **and** a nominated target (`P0_own_partial` with 1–2 open leaves or `>= 2` `breaks_at` notes). Manual Overseer nomination (`lts-fleet wedge open --trigger-kind overseer_nomination`) can also open a dossier directly without pool gridlock.
+- **Step B (recon, ~10m):** Dispatch 2–4 workers with disjoint `empirical` / `structural` / `reformulation` lenses (max 1 recon round per cycle, strictly read-only, 4-field entry).
+- **Step C (synthesis / outcome):** The Overseer selects 1–2 concrete seams (`rescue_helper` or `r1_reduction`); the closing worker exits immediately with `compiled_helper`, `accepted_reduction`, or `new_barrier` (writing any `new_barrier` back to `claims/attempt_notes.jsonl`).
 
 ---
 
@@ -134,8 +141,10 @@ Before writing production Lean code:
 - **Local-Only GUI Transcript Rail Exception:** The local `127.0.0.1` dashboard's read-only transcript viewer (`lts_fleet/transcript_feed.py`, serving `GET /api/feeds/transcript`) is the sole owner-approved exception for showing live harness session feeds in the operator's local GUI rails. AI agents, Overseers, CLI commands, and MCP tools never read cross-harness transcripts.
 - **Neutral `lts-fleet` Coordination Bus:** All cross-harness knowledge flows exclusively through the neutral workspace bus:
   - `claims/armada_bus.jsonl` — neutral advisories, structural warnings, and cross-pool handoffs,
-  - `docs/LEAN4_PATTERNS.md` & `docs/FLEET_SOP.md` — **Cargo-Pack-managed baselines**,
-  - `docs/LOCAL_PATTERNS.md` & `docs/LOCAL_SOP_NOTES.md` — **local workspace addenda** (never overwritten by Cargo Pack updates),
+  - `docs/LEAN4_PATTERNS.md`, `docs/FLEET_SOP.md`, `docs/ANTI_PATTERNS.md`, & `pack/rules/safety_triggers.json` — **Cargo-Pack-managed baselines** (`rules/safety_triggers.json` inside the Cargo Pack repo),
+  - `docs/LOCAL_PATTERNS.md`, `docs/LOCAL_SOP_NOTES.md`, & `docs/LOCAL_ANTI_PATTERNS.md` — **local workspace addenda** (never overwritten by Cargo Pack updates; `lts://docs/anti-patterns` serves managed + local),
   - `claims/skip_targets.jsonl` — objective defect blocks only,
+  - `claims/safety_triggers.jsonl` — local append log of API-level refusal incidents scoped to `(target_id, harness, model)`,
   - `claims/attempt_notes.jsonl` — shared approach history, `breaks_at` barriers, and salvaged facts (surfaced automatically on `claim` & `stage`),
+  - `claims/wedges/<pid>.jsonl` — bounded 3-step asynchronous Wedge Mode dossiers,
   - `claims/rescue/` — structured partial-work Lean checkpoints with verified helper lemmas.

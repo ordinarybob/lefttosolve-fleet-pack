@@ -1,0 +1,25 @@
+{
+  "schema_version": 1,
+  "entries": [
+    {
+      "target_id": "mo-104444",
+      "scope": "exact",
+      "harness": "codex",
+      "model": "default",
+      "trigger_type": "cyber",
+      "incident_count": 2,
+      "updated_utc": "2026-12-31T20:54:06Z",
+      "ttl_days": 30
+    },
+    {
+      "target_id": "mo-104444",
+      "scope": "exact",
+      "harness": "claude-code",
+      "model": "default",
+      "trigger_type": "cyber",
+      "incident_count": 2,
+      "updated_utc": "2026-12-31T20:54:06Z",
+      "ttl_days": 30
+    }
+  ]
+}

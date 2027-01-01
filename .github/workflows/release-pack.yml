@@ -1,0 +1,643 @@
+name: Release Pack
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+jobs:
+  security-gate:
+    uses: ./.github/workflows/security-gate.yml
+    permissions:
+      contents: read
+
+  static-lean-check:
+    needs: security-gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Run static Lean soundness & axiom-prep check across all Markdown files
+        run: |
+          python3 - <<'PY'
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          BLOCKED_KEYWORDS = {
+              "run_tac", "run_cmd", "elab", "elab_rules", "macro", "macro_rules",
+              "syntax", "declare_syntax_cat", "initialize", "builtin_initialize",
+              "axiom", "unsafe", "partial", "opaque", "native_decide", "sorryAx",
+              "sorry", "admit", "ofReduceBool", "ofReduceNat", "trustCompiler",
+              "skipKernelTC", "byAsSorry", "implemented_by", "set_option",
+          }
+          BLOCKED_ATTR_NAMES = {
+              "extern", "implemented_by", "macro", "elab", "init",
+              "builtin_init", "command_elab", "term_elab", "export",
+          }
+          BLOCKED_HASH_CMDS = {"eval", "reduce", "exit"}
+          BLOCKED_DOTTED = {
+              ("Lean", ".", "ofReduceBool"), ("Lean", ".", "ofReduceNat"),
+              ("Lean", ".", "trustCompiler"), ("debug", ".", "skipKernelTC"),
+              ("debug", ".", "byAsSorry"),
+          }
+          BLOCKED_GUILLEMET = {
+              "Lean.ofReduceBool", "Lean.ofReduceNat", "Lean.trustCompiler",
+              "debug.skipKernelTC", "debug.byAsSorry", "IO.FS", "IO.Process",
+              "_root_.IO", "_root_.System",
+          }
+          BLOCKED_OPEN_ROOTS = {"IO", "System", "Lean", "Lake"}
+          OPEN_STOP_WORDS = {
+              "in", "def", "theorem", "lemma", "abbrev", "example", "instance",
+              "structure", "class", "inductive", "namespace", "section", "end",
+              "variable", "universe", "import", "attribute", "open", "export",
+              "noncomputable", "private", "protected", "partial", "unsafe",
+              "axiom", "where", "by", "let", "have", "return", "do", "match", "if",
+          }
+          DECL_INTRO = {"def", "theorem", "lemma", "abbrev"}
+          DECL_MODS = {"private", "protected", "noncomputable", "meta", "public"}
+          IDENT_START = set("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_")
+          IDENT_CONT = IDENT_START | set("0123456789'")
+          HEX_CHARS = set("0123456789abcdefABCDEF")
+
+          def iter_fenced_blocks(text: str) -> list[tuple[str, str]]:
+              blocks: list[tuple[str, str]] = []
+              in_fence = False; fc = ""; fl = 0; lang = ""; buf: list[str] = []
+              for raw in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+                  sl = raw.lstrip(" "); lead = len(raw) - len(sl)
+                  if not in_fence:
+                      if lead <= 3 and sl and sl[0] in ("`", "~"):
+                          ch = sl[0]; cnt = len(sl) - len(sl.lstrip(ch))
+                          if cnt >= 3:
+                              info = sl[cnt:].strip()
+                              if ch == "`" and "`" in info:
+                                  continue
+                              lang = info.split()[0].lower() if info else ""
+                              in_fence = True; fc = ch; fl = cnt; buf = []
+                  else:
+                      if lead <= 3 and sl and sl[0] == fc:
+                          cnt = len(sl) - len(sl.lstrip(fc))
+                          if cnt >= fl and sl[cnt:].strip() == "":
+                              blocks.append((lang, "\n".join(buf)))
+                              in_fence = False; fc = ""; fl = 0; lang = ""; buf = []
+                              continue
+                      buf.append(raw)
+              return blocks
+
+          def _is_ident_prev(ch: str) -> bool:
+              return ch in IDENT_CONT or ch == "»"
+
+          def tokenize_lean(src: str) -> tuple[list[tuple[str, str, int, int]], str | None]:
+              tokens: list[tuple[str, str, int, int]] = []
+              n = len(src); i = 0; line_start = True; interp_stack: list[int] = []
+              while i < n:
+                  ch = src[i]
+                  if ch in " \t\r":
+                      i += 1; continue
+                  if ch == "\n":
+                      i += 1; line_start = True; continue
+                  if ch == "-" and i + 1 < n and src[i + 1] == "-":
+                      i += 2
+                      while i < n and src[i] != "\n":
+                          i += 1
+                      continue
+                  if ch == "/" and i + 1 < n and src[i + 1] == "-":
+                      i += 2; depth = 1
+                      while i < n and depth > 0:
+                          if src[i] == "/" and i + 1 < n and src[i + 1] == "-":
+                              depth += 1; i += 2
+                          elif src[i] == "-" and i + 1 < n and src[i + 1] == "/":
+                              depth -= 1; i += 2
+                          else:
+                              if src[i] == "\n":
+                                  line_start = True
+                              i += 1
+                      if depth != 0:
+                          return [], "unclosed_literal_or_comment"
+                      continue
+                  if ch == "}" and interp_stack:
+                      interp_stack[-1] -= 1
+                      if interp_stack[-1] == 0:
+                          interp_stack.pop(); tokens.append(("sym", "}", i, i + 1)); i += 1; closed = False
+                          while i < n:
+                              c = src[i]
+                              if c == "\\":
+                                  i += 2; continue
+                              if c == "{":
+                                  interp_stack.append(1); tokens.append(("sym", "{", i, i + 1)); i += 1; closed = True; break
+                              if c == '"':
+                                  i += 1; closed = True; break
+                              if c == "\n":
+                                  line_start = True
+                              i += 1
+                          if not closed:
+                              return [], "unclosed_literal_or_comment"
+                          line_start = False; continue
+                      tokens.append(("sym", "}", i, i + 1)); line_start = False; i += 1; continue
+                  if ch == "{" and interp_stack:
+                      interp_stack[-1] += 1; tokens.append(("sym", "{", i, i + 1)); line_start = False; i += 1; continue
+                  if ch == "r" and (i == 0 or not _is_ident_prev(src[i - 1])):
+                      j = i + 1
+                      while j < n and src[j] == "#":
+                          j += 1
+                      if j > i + 1 and j < n and src[j] == '"':
+                          end_delim = '"' + ("#" * (j - (i + 1)))
+                          cp = src.find(end_delim, j + 1)
+                          if cp == -1:
+                              return [], "unclosed_literal_or_comment"
+                          end = cp + len(end_delim)
+                          tokens.append(("str", "<STR>", i, end)); line_start = False; i = end; continue
+                  if ch == "!" and i + 1 < n and src[i + 1] == '"' and tokens and tokens[-1][0] in ("ident", "ident_bol"):
+                      tokens.append(("str", "<ISTR>", i, i + 2)); i += 2; closed = False
+                      while i < n:
+                          c = src[i]
+                          if c == "\\":
+                              i += 2; continue
+                          if c == "{":
+                              interp_stack.append(1); tokens.append(("sym", "{", i, i + 1)); i += 1; closed = True; break
+                          if c == '"':
+                              i += 1; closed = True; break
+                          if c == "\n":
+                              line_start = True
+                          i += 1
+                      if not closed:
+                          return [], "unclosed_literal_or_comment"
+                      line_start = False; continue
+                  if ch == '"':
+                      st = i; i += 1; closed = False
+                      while i < n:
+                          if src[i] == "\\":
+                              i += 2; continue
+                          if src[i] == '"':
+                              i += 1; closed = True; break
+                          if src[i] == "\n":
+                              line_start = True
+                          i += 1
+                      if not closed:
+                          return [], "unclosed_literal_or_comment"
+                      tokens.append(("str", "<STR>", st, i)); line_start = False; continue
+                  if ch == "'" and (i == 0 or not _is_ident_prev(src[i - 1])):
+                      st = i; j = i + 1
+                      if j < n and src[j] == "\\":
+                          j += 1
+                          if j < n:
+                              if src[j] == "x":
+                                  j += 1
+                                  if j + 2 <= n and all(c in HEX_CHARS for c in src[j:j + 2]):
+                                      j += 2
+                                  else:
+                                      return [], "unclosed_literal_or_comment"
+                              elif src[j] == "u":
+                                  j += 1
+                                  if j < n and src[j] == "{":
+                                      j += 1; hs = j
+                                      while j < n and src[j] in HEX_CHARS:
+                                          j += 1
+                                      if j == hs or j >= n or src[j] != "}":
+                                          return [], "unclosed_literal_or_comment"
+                                      j += 1
+                                  elif j + 4 <= n and all(c in HEX_CHARS for c in src[j:j + 4]):
+                                      j += 4
+                                  else:
+                                      return [], "unclosed_literal_or_comment"
+                              else:
+                                  j += 1
+                          if j < n and src[j] == "'":
+                              tokens.append(("char", "<CHR>", st, j + 1)); line_start = False; i = j + 1; continue
+                          return [], "unclosed_literal_or_comment"
+                      if j + 1 < n and src[j] != "'" and src[j] != "\n" and src[j + 1] == "'":
+                          tokens.append(("char", "<CHR>", st, j + 2)); line_start = False; i = j + 2; continue
+                  if ch == "«":
+                      st = i; cp = src.find("»", i + 1)
+                      if cp == -1:
+                          return [], "unclosed_literal_or_comment"
+                      tokens.append(("ident_bol" if line_start else "ident", src[i + 1:cp], st, cp + 1))
+                      line_start = False; i = cp + 1; continue
+                  if ch in IDENT_START:
+                      st = i; i += 1
+                      while i < n and src[i] in IDENT_CONT:
+                          i += 1
+                      tokens.append(("ident_bol" if line_start else "ident", src[st:i], st, i))
+                      line_start = False; continue
+                  tokens.append(("sym", ch, i, i + 1)); line_start = False; i += 1
+              return (tokens, None) if not interp_stack else ([], "unclosed_literal_or_comment")
+
+          def _skip_bracket(tokens: list[tuple[str, str, int, int]], open_idx: int) -> int:
+              m = len(tokens); depth = 1; j = open_idx + 1
+              while j < m and depth > 0:
+                  if tokens[j][0] == "sym" and tokens[j][1] == "[":
+                      depth += 1
+                  elif tokens[j][0] == "sym" and tokens[j][1] == "]":
+                      depth -= 1
+                  j += 1
+              return j
+
+          def _check_attr(tokens: list[tuple[str, str, int, int]], start_idx: int) -> bool:
+              m = len(tokens); depth = 1; j = start_idx
+              while j < m and depth > 0:
+                  tk, tv, _, _ = tokens[j]
+                  if tk == "sym" and tv == "[":
+                      depth += 1
+                  elif tk == "sym" and tv == "]":
+                      depth -= 1
+                  elif tk in ("ident", "ident_bol") and (tv in BLOCKED_ATTR_NAMES or tv in BLOCKED_KEYWORDS):
+                      return False
+                  j += 1
+              return depth == 0
+
+          def check_lean_tokens(tokens: list[tuple[str, str, int, int]]) -> str | None:
+              m = len(tokens); i = 0
+              while i < m:
+                  kind, val, _, _ = tokens[i]
+                  if kind in ("ident", "ident_bol"):
+                      if val in BLOCKED_KEYWORDS or val in BLOCKED_GUILLEMET:
+                          return "banned_syntax"
+                      if val == "import":
+                          j = i + 1
+                          if j < m and tokens[j][1] == "all":
+                              j += 1
+                          if j < m:
+                              m0 = tokens[j][1]
+                              if m0 in {"Lean", "Lake"} or m0.startswith(("Lean.", "Lake.", "Init.System")):
+                                  return "banned_syntax"
+                              if m0 == "Init" and j + 2 < m and tokens[j + 1][1] == "." and tokens[j + 2][1] == "System":
+                                  return "banned_syntax"
+                      if val in BLOCKED_OPEN_ROOTS and i + 1 < m and tokens[i + 1][1] == ".":
+                          return "banned_syntax"
+                      if val == "_root_" and i + 2 < m and tokens[i + 1][1] == "." and tokens[i + 2][1] in BLOCKED_OPEN_ROOTS:
+                          return "banned_syntax"
+                      if val == "open":
+                          j = i + 1
+                          while j < m:
+                              tk, tv, _, _ = tokens[j]
+                              if tk == "sym" and tv in (";", "#", "@"):
+                                  break
+                              if tk in ("ident", "ident_bol"):
+                                  if tv in OPEN_STOP_WORDS:
+                                      break
+                                  if tv in BLOCKED_OPEN_ROOTS or tv.startswith(("Lean.", "Lake.", "IO.", "System.", "Init.System")):
+                                      return "banned_syntax"
+                                  if tv == "Init" and j + 2 < m and tokens[j + 1][1] == "." and tokens[j + 2][1] == "System":
+                                      return "banned_syntax"
+                              j += 1
+                      if val == "attribute" and i + 1 < m and tokens[i + 1][0] == "sym" and tokens[i + 1][1] == "[":
+                          if not _check_attr(tokens, i + 2):
+                              return "banned_syntax"
+                  if kind == "sym" and val == "#" and i + 1 < m and tokens[i + 1][1] in BLOCKED_HASH_CMDS:
+                      return "banned_syntax"
+                  if i + 2 < m and (val, tokens[i + 1][1], tokens[i + 2][1]) in BLOCKED_DOTTED:
+                      return "banned_syntax"
+                  if kind == "sym" and val == "@" and i + 1 < m and tokens[i + 1][0] == "sym" and tokens[i + 1][1] == "[":
+                      if not _check_attr(tokens, i + 2):
+                          return "banned_syntax"
+                  i += 1
+              return None
+
+          def prepare_axiom_check_source(src: str, tokens: list[tuple[str, str, int, int]]) -> tuple[str, list[str]]:
+              decl_names: list[str] = []
+              scope_stack: list[tuple[str, str]] = []
+              ns_stack: list[str] = []
+              ex_idx = 0; m = len(tokens); i = 0; prev_semi = False
+              while i < m:
+                  kind, val, start, _ = tokens[i]
+                  if kind == "sym" and val == ";":
+                      prev_semi = True; i += 1; continue
+                  at_bol = (i == 0) or ("\n" in src[tokens[i - 1][3]:start])
+                  at_start = (kind == "ident_bol") or at_bol or prev_semi
+                  prev_semi = False
+                  if not at_start:
+                      i += 1; continue
+                  if val == "namespace" and i + 1 < m and tokens[i + 1][0] in ("ident", "ident_bol"):
+                      scope_stack.append(("ns", tokens[i + 1][1])); ns_stack.append(tokens[i + 1][1]); i += 2; continue
+                  if val == "section":
+                      sec_n = tokens[i + 1][1] if (i + 1 < m and tokens[i + 1][0] in ("ident", "ident_bol") and tokens[i + 1][1] not in DECL_MODS and tokens[i + 1][1] not in DECL_INTRO) else ""
+                      scope_stack.append(("sec", sec_n)); i += 2 if sec_n else 1; continue
+                  if val == "end":
+                      if scope_stack and scope_stack.pop()[0] == "ns" and ns_stack:
+                          ns_stack.pop()
+                      i += 1; continue
+                  j = i; consumed = False
+                  while j < m:
+                      tk, tv, _, _ = tokens[j]
+                      if tk == "sym" and tv == "@" and j + 1 < m and tokens[j + 1][0] == "sym" and tokens[j + 1][1] == "[":
+                          j = _skip_bracket(tokens, j + 1); consumed = True; continue
+                      if tk in ("ident", "ident_bol") and tv == "attribute" and j + 1 < m and tokens[j + 1][0] == "sym" and tokens[j + 1][1] == "[":
+                          j = _skip_bracket(tokens, j + 1); consumed = True; continue
+                      if tk in ("ident", "ident_bol") and tv in DECL_MODS:
+                          j += 1; consumed = True; continue
+                      break
+                  if j < m and (consumed or val in DECL_INTRO or val == "example"):
+                      kw = tokens[j][1]
+                      if kw == "example":
+                          ex_idx += 1; decl_names.append(".".join((*ns_stack, f"__pack_example_{ex_idx}__"))); i = j + 1; continue
+                      if kw in DECL_INTRO and j + 1 < m and tokens[j + 1][0] in ("ident", "ident_bol"):
+                          decl_names.append(".".join((*ns_stack, tokens[j + 1][1]))); i = j + 2; continue
+                      if consumed:
+                          i = j; continue
+                  i += 1
+              return src, decl_names
+
+          root = Path(".").resolve()
+          ls = subprocess.run(["git", "ls-files", "-s", "-z"], capture_output=True, check=True)
+          checked = 0
+          errors: list[str] = []
+          for raw_rec in ls.stdout.split(b"\x00"):
+              if not raw_rec:
+                  continue
+              meta, pb = raw_rec.split(b"\t", 1)
+              mode = meta.split(b" ", 1)[0].decode("ascii", errors="replace")
+              rel = pb.decode("utf-8", errors="replace")
+              if mode in ("120000", "160000") or not rel.endswith(".md"):
+                  continue
+              fp = (root / rel).resolve()
+              if root not in fp.parents or (root / rel).is_symlink() or not fp.is_file():
+                  continue
+              for idx, (lang, code) in enumerate(iter_fenced_blocks(fp.read_text(encoding="utf-8", errors="replace")), 1):
+                  if lang not in {"lean", "lean4"}:
+                      continue
+                  checked += 1
+                  toks, lerr = tokenize_lean(code)
+                  if lerr is not None:
+                      errors.append(f"{rel} block #{idx}: {lerr}")
+                      continue
+                  terr = check_lean_tokens(toks)
+                  if terr is not None:
+                      errors.append(f"{rel} block #{idx}: {terr}")
+                      continue
+                  prepare_axiom_check_source(code, toks)
+          if errors:
+              print("STATIC LEAN CHECK FAILED:", file=sys.stderr)
+              for e in errors:
+                  print(f"  - {e}", file=sys.stderr)
+              sys.exit(1)
+          print(f"STATIC LEAN CHECK PASSED ({checked} fenced Lean block(s) verified)")
+          PY
+
+  release-pack:
+    needs: [security-gate, static-lean-check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: "3.12"
+
+      - name: Verify release tag, manifest completeness, and compute --latest flag
+        id: check_tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+          from datetime import datetime
+          from pathlib import Path
+
+          SEMVER_TAG_RE = re.compile(r"^v(\d+\.\d+\.\d+)$")
+          SEMVER_PLAIN_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
+          SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+          EXPECTED_REPO = "ordinarybob/lefttosolve-fleet-pack"
+          ALLOWED_PREFIXES = ("knowledge/", "rules/", "prompts/", "intake/")
+          ALLOWED_SUFFIXES = (".md", ".json")
+          MAX_PACK_FILES = 50
+          MAX_FILE_BYTES = 1024 * 1024
+          MAX_TOTAL_PACK_BYTES = 5 * 1024 * 1024
+          UTC_ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|\+00:00)$")
+          WIN_RESERVED = {"CON", "PRN", "AUX", "NUL"} | {f"COM{i}" for i in range(1, 10)} | {f"LPT{i}" for i in range(1, 10)}
+
+          def reject_json_constant(token: str) -> None:
+              raise ValueError(f"Disallowed JSON constant: {token}")
+
+          def reject_dup_json_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+              out: dict[str, object] = {}
+              for k, v in pairs:
+                  if k in out:
+                      raise ValueError(f"Duplicate JSON key: {k!r}")
+                  out[k] = v
+              return out
+
+          def loads_strict_json(raw: str) -> object:
+              return json.loads(raw, parse_constant=reject_json_constant, object_pairs_hook=reject_dup_json_keys)
+
+          def parse_semver(raw: str) -> tuple[int, int, int]:
+              m = SEMVER_PLAIN_RE.fullmatch(raw.strip())
+              if not m:
+                  raise ValueError(f"Invalid semver: {raw!r}")
+              return int(m.group(1)), int(m.group(2)), int(m.group(3))
+
+          def is_safe_rel(rel: str) -> bool:
+              if not rel or "\\" in rel or rel.startswith("/") or "\x00" in rel:
+                  return False
+              if any(ord(ch) < 32 or ord(ch) == 127 for ch in rel):
+                  return False
+              parts = rel.split("/")
+              if any(p in ("", ".", "..") or p.endswith((" ", ".")) for p in parts):
+                  return False
+              for p in parts:
+                  if p.split(".", 1)[0].upper() in WIN_RESERVED:
+                      return False
+              return rel.startswith(ALLOWED_PREFIXES) and rel.endswith(ALLOWED_SUFFIXES)
+
+          def check_no_symlink_components(root: Path, rel: str) -> bool:
+              cur = root
+              for part in rel.split("/"):
+                  cur = cur / part
+                  if cur.is_symlink():
+                      return False
+              return True
+
+          def fetch_all_releases(gh_repo: str) -> list[dict]:
+              all_items: list[dict] = []
+              for page in range(1, 51):
+                  rel_proc = subprocess.run(
+                      ["gh", "api", f"repos/{gh_repo}/releases?per_page=100&page={page}"],
+                      capture_output=True,
+                      text=True,
+                      check=True,
+                  )
+                  batch = loads_strict_json(rel_proc.stdout or "[]")
+                  if not isinstance(batch, list) or not batch:
+                      break
+                  for item in batch:
+                      if isinstance(item, dict):
+                          all_items.append(item)
+                  if len(batch) < 100:
+                      break
+              return all_items
+
+          tag = os.environ.get("TAG", "").strip()
+          m = SEMVER_TAG_RE.fullmatch(tag)
+          if not m:
+              print(f"RELEASE CHECK FAILED: invalid semver tag {tag!r}", file=sys.stderr)
+              sys.exit(1)
+          tag_version = m.group(1)
+          tag_tuple = parse_semver(tag_version)
+
+          root = Path(".").resolve()
+          manifest_path = root / "manifest.json"
+          if manifest_path.is_symlink() or not manifest_path.is_file():
+              print("RELEASE CHECK FAILED: manifest.json is missing or a symlink", file=sys.stderr)
+              sys.exit(1)
+
+          manifest = loads_strict_json(manifest_path.read_text(encoding="utf-8"))
+          if not isinstance(manifest, dict):
+              print("RELEASE CHECK FAILED: manifest.json must be a JSON object", file=sys.stderr)
+              sys.exit(1)
+
+          errors: list[str] = []
+          sv = manifest.get("schema_version")
+          if type(sv) is not int or sv != 1:
+              errors.append(f"schema_version must be integer 1, got {sv!r}")
+          repo_field = manifest.get("repo")
+          if repo_field != EXPECTED_REPO:
+              errors.append(f"repo must be {EXPECTED_REPO!r}, got {repo_field!r}")
+          pack_version = manifest.get("pack_version")
+          if not isinstance(pack_version, str) or pack_version != tag_version:
+              errors.append(f"tag {tag!r} ({tag_version}) != manifest pack_version {pack_version!r}")
+          min_fv = manifest.get("min_fleet_version")
+          if not isinstance(min_fv, str):
+              errors.append("min_fleet_version must be a semver string")
+          else:
+              try:
+                  parse_semver(min_fv)
+              except ValueError as exc:
+                  errors.append(str(exc))
+          updated_utc = manifest.get("updated_utc")
+          if not isinstance(updated_utc, str) or not UTC_ISO_RE.fullmatch(updated_utc):
+              errors.append(f"updated_utc must be ISO-8601 UTC string, got {updated_utc!r}")
+          else:
+              try:
+                  datetime.fromisoformat(updated_utc[:-1] + "+00:00" if updated_utc.endswith("Z") else updated_utc)
+              except ValueError:
+                  errors.append(f"updated_utc is not a valid timestamp: {updated_utc!r}")
+
+          entries = manifest.get("files")
+          if not isinstance(entries, list) or not entries:
+              errors.append("manifest.json 'files' must be a non-empty list")
+              entries = []
+          elif len(entries) > MAX_PACK_FILES:
+              errors.append(f"manifest.json exceeds {MAX_PACK_FILES} files")
+
+          seen_exact: set[str] = set()
+          seen_lower: set[str] = set()
+          total_bytes = 0
+          for idx, entry in enumerate(entries):
+              if not isinstance(entry, dict):
+                  errors.append(f"files[{idx}] is not an object")
+                  continue
+              rel = entry.get("path")
+              if not isinstance(rel, str) or not is_safe_rel(rel):
+                  errors.append(f"files[{idx}] invalid path {rel!r}")
+                  continue
+              if rel in seen_exact or rel.lower() in seen_lower:
+                  errors.append(f"{rel}: duplicate path in manifest (exact or case-insensitive)")
+                  continue
+              seen_exact.add(rel)
+              seen_lower.add(rel.lower())
+              if not check_no_symlink_components(root, rel):
+                  errors.append(f"{rel}: symlink component is forbidden")
+                  continue
+              fp = (root / rel).resolve()
+              if root not in fp.parents or not fp.is_file():
+                  errors.append(f"{rel}: missing or outside repo root")
+                  continue
+              expected_bytes = entry.get("bytes")
+              if type(expected_bytes) is not int or expected_bytes <= 0 or expected_bytes > MAX_FILE_BYTES:
+                  errors.append(f"{rel}: invalid byte count {expected_bytes!r}")
+                  continue
+              total_bytes += expected_bytes
+              if total_bytes > MAX_TOTAL_PACK_BYTES:
+                  errors.append(f"{rel}: total pack size exceeds {MAX_TOTAL_PACK_BYTES} bytes")
+              expected_sha = entry.get("sha256")
+              if not isinstance(expected_sha, str) or not SHA256_RE.fullmatch(expected_sha):
+                  errors.append(f"{rel}: invalid sha256 {expected_sha!r}")
+                  continue
+              lf_bytes = fp.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+              if len(lf_bytes) != expected_bytes:
+                  errors.append(f"{rel}: LF byte size {len(lf_bytes)} != manifest {expected_bytes}")
+              got_sha = hashlib.sha256(lf_bytes).hexdigest()
+              if got_sha != expected_sha:
+                  errors.append(f"{rel}: LF sha256 {got_sha} != manifest {expected_sha}")
+
+          ls = subprocess.run(["git", "ls-files", "-s", "-z"], capture_output=True, check=True)
+          for raw_rec in ls.stdout.split(b"\x00"):
+              if not raw_rec:
+                  continue
+              meta, path_b = raw_rec.split(b"\t", 1)
+              mode = meta.split(b" ", 1)[0].decode("ascii", errors="replace")
+              rel = path_b.decode("utf-8", errors="replace")
+              if mode in ("120000", "160000"):
+                  errors.append(f"{rel}: forbidden git mode {mode}")
+                  continue
+              if rel.startswith(ALLOWED_PREFIXES) and rel.endswith(ALLOWED_SUFFIXES) and rel not in seen_exact:
+                  errors.append(f"{rel}: file missing from manifest.json")
+
+          if errors:
+              print("RELEASE CHECK FAILED:", file=sys.stderr)
+              for err in errors:
+                  print(f"  - {err}", file=sys.stderr)
+              sys.exit(1)
+
+          gh_repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+          is_latest = True
+          if gh_repo:
+              releases = fetch_all_releases(gh_repo)
+              highest: tuple[int, int, int] | None = None
+              for item in releases:
+                  if item.get("prerelease") or item.get("draft"):
+                      continue
+                  rtag = str(item.get("tag_name") or "").strip()
+                  rm = SEMVER_TAG_RE.fullmatch(rtag)
+                  if not rm:
+                      continue
+                  rt = parse_semver(rm.group(1))
+                  if highest is None or rt > highest:
+                      highest = rt
+              if highest is not None and tag_tuple < highest:
+                  is_latest = False
+
+          gh_out = os.environ.get("GITHUB_OUTPUT", "")
+          if gh_out:
+              with open(gh_out, "a", encoding="utf-8") as fh:
+                  fh.write(f"is_latest={'true' if is_latest else 'false'}\n")
+          print(f"RELEASE CHECK PASSED: {tag} matches manifest.json ({len(entries)} files verified, is_latest={is_latest})")
+          PY
+
+      - name: Publish or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          IS_LATEST: ${{ steps.check_tag.outputs.is_latest }}
+        run: |
+          LATEST_FLAG="--latest=false"
+          if [ "$IS_LATEST" = "true" ]; then
+            LATEST_FLAG="--latest"
+          fi
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" "$LATEST_FLAG" --title "Cargo Pack $TAG"
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "Cargo Pack $TAG" "$LATEST_FLAG" --generate-notes
+          fi

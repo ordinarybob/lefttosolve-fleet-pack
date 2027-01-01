@@ -8,43 +8,43 @@
       "flags": "i"
     },
     {
-      "category": "approach_barrier",
-      "pattern": "breaks_at|approach\\s+failed|barrier|needs\\s+new|open\\s+(?:problem|conjecture|core|question|case|branch)|remains\\s+open|leaves?\\s+[^\\n]{0,40}\\bopen\\b|still\\s+open|research[\\s_-]*core",
-      "flags": "i"
-    },
-    {
-      "category": "false_or_misstated",
-      "pattern": "\\bfalse\\b|counterexample|\\bcex\\b|mis-?stated|unfaithful|typo|broken\\s+statement|trivially\\s+false",
-      "flags": "i"
-    },
-    {
-      "category": "oom_or_memory",
-      "pattern": "\\boom\\b|memory|ram|rss|excessive\\s+memory|heartbeat|timeout|whnf|blowup",
-      "flags": "i"
-    },
-    {
-      "category": "size_or_cert_budget",
-      "pattern": "\\bkib\\b|512|1850|too\\s+large|table|certificate|exponential|combinatorial",
+      "category": "rate_limit_429",
+      "pattern": "\\b429\\b|too\\s+many\\s+requests|rate[\\s_-]*limit",
       "flags": "i"
     },
     {
       "category": "sorryAx_or_tainted",
-      "pattern": "sorryax|tainted|\\baxiom\\b",
+      "pattern": "\\bsorryax\\b|\\btainted\\b|\\b(?:disallowed|custom|uses|contains|banned)\\s+axiom\\b|\\baxiom\\s+violation\\b",
       "flags": "i"
     },
     {
-      "category": "reported_elsewhere",
-      "pattern": "reported|flagged|refuted|statement_under_review|desk\\s+withheld",
+      "category": "oom_or_memory",
+      "pattern": "\\boom\\b|\\bmemory\\b|\\bram\\b|\\brss\\b|excessive\\s+memory|\\bheartbeats?\\b|\\btimeout\\b|\\bwhnf\\b|\\bblowup\\b",
+      "flags": "i"
+    },
+    {
+      "category": "false_or_misstated",
+      "pattern": "(?<!\\bno\\s)(?<!\\bnot\\s)(?<!\\bwithout\\s)(?:\\bcounterexample\\b|\\bcex\\b)|\\bmis-?stated\\b|\\bunfaithful\\b|\\btypo\\b|\\bbroken\\s+statement\\b|\\b(?:trivially|statement\\s+is|claim\\s+is|goal\\s+is|root\\s+is|proved)\\s+false\\b|\\bdisproved\\b",
       "flags": "i"
     },
     {
       "category": "unregistered_4th",
-      "pattern": "unregistered|4th\\+",
+      "pattern": "\\bunregistered\\b|4th\\+",
       "flags": "i"
     },
     {
-      "category": "rate_limit_429",
-      "pattern": "\\b429\\b|too\\s+many\\s+requests|rate[\\s_-]*limit",
+      "category": "reported_elsewhere",
+      "pattern": "\\breported\\s+(?:solved\\s+)?elsewhere\\b|\\breported\\b|\\bflagged\\b|\\brefuted\\b|\\bstatement_under_review\\b|\\bdesk\\s+withheld\\b",
+      "flags": "i"
+    },
+    {
+      "category": "size_or_cert_budget",
+      "pattern": "\\bkib\\b|\\b(?:512|1850)\\b|\\btoo\\s+large\\b|\\btable\\b|\\bcertificate\\b|\\bexponential\\b|\\bcombinatorial\\b",
+      "flags": "i"
+    },
+    {
+      "category": "approach_barrier",
+      "pattern": "\\bbreaks_at\\b|\\bapproach\\s+failed\\b|\\bbarrier\\b|\\bneeds\\s+new\\b|\\bopen\\s+(?:problem|conjecture|core|question|case|branch)\\b|\\bremains\\s+open\\b|\\bleaves?\\s+(?!no\\b|0\\b|zero\\b|none\\b)[^\\n]{0,40}\\bopen\\b|\\bstill\\s+open\\b|(?<![a-z0-9])research[\\s_-]*core(?![a-z0-9])",
       "flags": "i"
     }
   ],

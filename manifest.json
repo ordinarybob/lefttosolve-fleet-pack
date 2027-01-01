@@ -1,27 +1,45 @@
 {
   "schema_version": 1,
-  "pack_version": "1.2.2",
-  "min_fleet_version": "0.4.4",
+  "pack_version": "1.3.0",
+  "min_fleet_version": "0.5.3",
   "repo": "ordinarybob/lefttosolve-fleet-pack",
-  "updated_utc": "2026-12-31T19:05:33Z",
+  "updated_utc": "2027-01-01T01:49:48Z",
   "files": [
     {
-      "path": "knowledge/LEAN4_PATTERNS.md",
-      "category": "lean_patterns",
-      "bytes": 81148,
-      "sha256": "06424a9a1e246f49ddeb7062d4ff829e1a52c2c0741f7649faeca751875b86ac"
+      "path": "intake/README.md",
+      "category": "intake",
+      "bytes": 833,
+      "sha256": "530355c6f9a4e92f5442bc433f577a3535b04133ec6a90b6132c28514e90714e"
+    },
+    {
+      "path": "knowledge/ANTI_PATTERNS.md",
+      "category": "anti_patterns",
+      "bytes": 10628,
+      "sha256": "046b2f21139c989cda4a5e33792debda9f1d88375c29fbce84323c93adb9baac"
     },
     {
       "path": "knowledge/FLEET_SOP.md",
       "category": "fleet_sop",
-      "bytes": 19193,
-      "sha256": "0339fb721f24e38fb41abbd8adde28f169dcbd5e96a850701c42458bf11fb1fa"
+      "bytes": 21615,
+      "sha256": "50cba263ed5fb35288265628a897196fd06adc9161ecd82970b7bb9e4cb880fe"
     },
     {
-      "path": "rules/failure_clusters.json",
-      "category": "failure_clusters",
-      "bytes": 3136,
-      "sha256": "aaa3ab6a9adfd0b509324c5d880a98260c123ef299dca60bf068aad82813efea"
+      "path": "knowledge/LEAN4_PATTERNS.md",
+      "category": "lean_patterns",
+      "bytes": 57018,
+      "sha256": "3e94a9d3182a256899d4c2ec78ee37a709b27980b3894c502ba27c1a9e7802d8"
+    },
+    {
+      "path": "prompts/PROPOSALS.md",
+      "category": "prompts",
+      "bytes": 398,
+      "sha256": "69c2416b852e9a59ce01576d044bafbcf40448bf38377f511281810a4577b732"
+    },
+    {
+      "path": "prompts/README.md",
+      "category": "prompts",
+      "bytes": 882,
+      "sha256": "453ae92d896e09420aea2bc368c568ea9dec919721d6bf040b2047caa29d1ebf"
     },
     {
       "path": "rules/discovery_priors.json",
@@ -30,16 +48,16 @@
       "sha256": "9160505e8c35a8e70dc77af3001f0e687f3b474f9ae6eaecc4981203f2ca8f03"
     },
     {
-      "path": "prompts/README.md",
-      "category": "prompts",
-      "bytes": 603,
-      "sha256": "b105d52789d834f558e79925f7db2ed76be97893b21a10eaec1eaa56c0e6b750"
+      "path": "rules/failure_clusters.json",
+      "category": "failure_clusters",
+      "bytes": 3632,
+      "sha256": "01f9c8b6f644bb055b0ec60633974d1a0524bd897f19100aab26bec6f2d56711"
     },
     {
-      "path": "intake/README.md",
-      "category": "intake",
-      "bytes": 833,
-      "sha256": "530355c6f9a4e92f5442bc433f577a3535b04133ec6a90b6132c28514e90714e"
+      "path": "rules/safety_triggers.json",
+      "category": "safety_triggers",
+      "bytes": 541,
+      "sha256": "db2b478b5794eed99c979efa48c017544f2d830d13d4a99ecd3fac46b8e03572"
     }
   ]
 }

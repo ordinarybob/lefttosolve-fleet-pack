@@ -1,12 +1,19 @@
 name: Deliver Cargo
-description: Submit sanitized, non-executable Lean 4 patterns, SOP guardrails, failure rules, or prompt refinements.
+description: Submit sanitized, non-executable Lean 4 patterns, SOP guardrails, anti-patterns, failure rules, safety triggers, or prompt refinements.
 labels: ["deliver-cargo"]
 body:
   - type: markdown
     attributes:
       value: |
         Submit **data-only** optimizations (no scripts, binaries, raw logs, local paths, emails, hostnames, or tokens).
-        Submissions are automatically screened by CI and manually reviewed before inclusion.
+        Submissions are screened automatically by CI and manually reviewed before inclusion.
+
+        **Key constraints:**
+        - Total title + body must be `<= 256 KiB` (UTF-8 bytes).
+        - Links must use `https://` on allowlisted hosts only (no embedded credentials or path traversal).
+        - No hidden Unicode, bidi, or tag characters; no dangerous shell or credential commands; no banned Lean constructs inside ```` ```lean ```` fences.
+        - `safety_trigger` submissions must contain strictly the 8 metadata-only keys (`target_id`, `scope`, `harness`, `model`, `trigger_type`, `incident_count >= 2`, `updated_utc`, `ttl_days` — `1..30` when `model == "default"`), with **no** `worker`, `session_id`, or `incidents` fields.
+        - Structured bundles use a fenced ```` ```json ```` block with `{"schema_version": 1, "pack_repo": "ordinarybob/lefttosolve-fleet-pack", "items": [...]}`.
   - type: dropdown
     id: category
     attributes:
@@ -14,9 +21,11 @@ body:
       options:
         - Lean 4 Pattern
         - SOP Guardrail
+        - Anti-Pattern
         - Prompt Refinement
         - Systematization Rule
         - Telemetry Insight (anonymized counts)
+        - Safety Trigger
         - Mixed / Multiple
     validations:
       required: true
@@ -24,7 +33,7 @@ body:
     id: fleet_version
     attributes:
       label: LeftToSolve Fleet Version
-      placeholder: e.g. v0.4.5
+      placeholder: e.g. v0.5.3
     validations:
       required: false
   - type: textarea
@@ -38,7 +47,6 @@ body:
     id: bundle
     attributes:
       label: Sanitized Markdown / JSON Bundle
-      description: Paste the sanitized bundle from LeftToSolve Fleet's Deliver Cargo modal (or draft directly here).
-      render: markdown
+      description: Paste the sanitized bundle from LeftToSolve Fleet's Deliver Cargo modal (or paste raw Markdown / fenced ```json directly here).
     validations:
       required: true

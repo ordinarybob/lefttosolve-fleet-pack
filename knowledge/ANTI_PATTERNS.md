@@ -9,7 +9,7 @@ This managed Cargo Pack document catalogs recurring, falsifiable failure traps a
 - `knowledge/ANTI_PATTERNS.md` is the managed baseline synced into workspace `docs/ANTI_PATTERNS.md`.
 - Local operator-authored notes live in `docs/LOCAL_ANTI_PATTERNS.md` and are never overwritten by pack updates.
 - When serving `lts://docs/anti-patterns`, the runtime appends `docs/LOCAL_ANTI_PATTERNS.md` (if present) after the managed baseline.
-- Retracted or corrected entries in newer Cargo Pack releases claw back automatically on pack update.
+- Retracted or corrected entries in newer Cargo Pack releases roll out automatically on pack update.
 
 ## Entry Format
 

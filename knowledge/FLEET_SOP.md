@@ -108,7 +108,7 @@ Before writing production Lean code:
      - **No compiled helper lemma yet:** run `lts-fleet claim release --worker <x> --problem <id> --reason "<approach>; breaks_at: <step>; salvage: <facts>"` (lands in `attempt_notes.jsonl` with a progressive cooldown, or `skip_targets.jsonl` if objectively defective).
 
 ### Systemic Wedge Mode (`claims/wedges/<pid>.jsonl`)
-When work stalls broadly or a target accumulates repeated barriers, run a bounded 3-step asynchronous dossier via `lts-fleet wedge ...` (`status`, `detect`, `open`, `recon`, `synthesize`, `outcome`) or MCP `fleet_wedge_action` — **zero live chat rooms**:
+When work stalls broadly or a target accumulates repeated barriers, run a bounded 3-step asynchronous dossier via `lts-fleet wedge ...` (`status`, `detect`, `open`, `recon`, `synthesize`, `outcome`) or MCP `fleet_wedge_action`:
 - **Step A (trigger):** Automatic wake requires **both** pool gridlock (`>= 3` idle, zero-compile, or cycling workers) **and** a nominated target (`P0_own_partial` with 1–2 open leaves or `>= 2` `breaks_at` notes). Manual Overseer nomination (`lts-fleet wedge open --trigger-kind overseer_nomination`) can also open a dossier directly without pool gridlock.
 - **Step B (recon, ~10m):** Dispatch 2–4 workers with disjoint `empirical` / `structural` / `reformulation` lenses (max 1 recon round per cycle, strictly read-only, 4-field entry).
 - **Step C (synthesis / outcome):** The Overseer selects 1–2 concrete seams (`rescue_helper` or `r1_reduction`); the closing worker exits immediately with `compiled_helper`, `accepted_reduction`, or `new_barrier` (writing any `new_barrier` back to `claims/attempt_notes.jsonl`).

@@ -13,7 +13,7 @@ Contains **zero executable code** — strictly Markdown and JSON (plus SHA-pinne
 - `prompts/README.md` — guidance and safety rules for proposing prompt refinements.
 - `prompts/PROPOSALS.md` — landing log for accepted `prompt_refinement` proposals (manually reviewed before porting into LeftToSolve Fleet; not auto-synced via `DOC_APPLY_MAP`).
 - `intake/README.md` — how community harvest submissions are screened, reviewed, and merged (`custom` target).
-- `manifest.json` — pack version, `min_fleet_version` (`0.5.3`), and LF-normalized SHA-256 digests and byte counts for every canonical file.
+- `manifest.json` — pack version, `min_fleet_version` (`0.7.0`), and LF-normalized SHA-256 digests and byte counts for every canonical file.
 
 ## CI Workflows (SHA-Pinned Actions)
 

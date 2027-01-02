@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
-  "pack_version": "1.3.1",
-  "min_fleet_version": "0.5.3",
+  "pack_version": "1.4.0",
+  "min_fleet_version": "0.7.0",
   "repo": "ordinarybob/lefttosolve-fleet-pack",
-  "updated_utc": "2027-01-01T05:52:17Z",
+  "updated_utc": "2027-01-02T05:16:45Z",
   "files": [
     {
       "path": "intake/README.md",
@@ -14,20 +14,20 @@
     {
       "path": "knowledge/ANTI_PATTERNS.md",
       "category": "anti_patterns",
-      "bytes": 10627,
-      "sha256": "ccd6d96479f6b535c7e909520bceea0462862bf7ec8feb363daaf40d6d46264f"
+      "bytes": 17916,
+      "sha256": "010a3ae36c73a1bf05eb2868db030d03d52c27880c8a139c557f0a2185240b07"
     },
     {
       "path": "knowledge/FLEET_SOP.md",
       "category": "fleet_sop",
-      "bytes": 21586,
-      "sha256": "bbbf910eb765870eb4decf528857c4e2a62d25c5ba1200e3bbbc4dd194ca28d5"
+      "bytes": 23766,
+      "sha256": "4241a16c7dad784c43c64d6b8ca333e5a403347982a1c34e26779064a0c75d1a"
     },
     {
       "path": "knowledge/LEAN4_PATTERNS.md",
       "category": "lean_patterns",
-      "bytes": 57018,
-      "sha256": "3e94a9d3182a256899d4c2ec78ee37a709b27980b3894c502ba27c1a9e7802d8"
+      "bytes": 57044,
+      "sha256": "38457b830d648291d09a3f13db7739db556f7e78d66ee8c3a3e01f1e9c5ee7d8"
     },
     {
       "path": "prompts/PROPOSALS.md",

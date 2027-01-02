@@ -51,12 +51,12 @@ This managed Cargo Pack document catalogs recurring, falsifiable failure traps a
 
 ## Fleet, Orchestration & Verification Traps
 
-### AP-004: Degenerate prefix peel-offs and trivial reductions
+### AP-004: Unclosed partial reductions, open-tail splits, and degenerate prefix peels
 - **Class:** `submission-gate`
-- **Symptom:** `lts-fleet atomic-submit` exits with code `2` and `DEGENERATE_REDUCTION_REFUSED`.
-- **Root cause:** The proposed partial reduction re-wraps a single hypothesis, splits off a tautological `True` leaf, or peels off a small finite prefix while leaving the complementary tail unreduced.
-- **Do instead:** Inline compact 2-4 helper proofs into a standalone root proof with `lts-fleet inline`, or submit a genuine structural decomposition with at least two materially simpler sub-lemmas whose hypotheses cleanly divide the remaining work.
-- **Verified by:** `DEGENERATE_REDUCTION_REFUSED` mechanical gate in `lts-fleet atomic-submit` (exit `2`).
+- **Symptom:** `lts-fleet atomic-submit` exits with code `2` (`DEGENERATE_REDUCTION_REFUSED` or `UNCLOSED_REDUCTION_REFUSED` / `DEEP_UNCLOSED_REDUCTION_REFUSED`).
+- **Root cause:** The bundle leaves one or more declared `H1..Hk` sub-lemmas unproved (e.g., 2/3 or 3/4 textbook setup lemmas parked in front of an unsolved conjecture), re-wraps a single hypothesis, splits off a tautological `True` leaf, packs bare `H1 ∧ H2` clauses with nothing proved, or peels off a small finite prefix while leaving the complementary tail unreduced.
+- **Do instead:** Close the target completely: inline compact helper proofs into a standalone `proofs/<root>.lean` with `lts-fleet inline`, or submit a complete atomic bundle closing every declared `H1..Hk`. When a proof does not close yet, checkpoint verified compiled helpers locally via `lts-fleet claim release --rescue` (within the active rescue cap) and record a structured `breaks_at` note instead of submitting an unclosed split.
+- **Verified by:** Closed-only submission gate in `lts-fleet atomic-submit` (exit `2`) and Blind Step-Back Critic audits.
 
 ### AP-005: False-positive permanent skipping from subjective prose or negated phrases
 - **Class:** `fleet-ops`
@@ -99,3 +99,59 @@ This managed Cargo Pack document catalogs recurring, falsifiable failure traps a
 - **Root cause:** Using broad, static topic-keyword heuristics instead of structured provider API refusal telemetry scoped to the specific target, harness, and model that actually refused it.
 - **Do instead:** Track refusals strictly via API-level incidents in `claims/safety_triggers.jsonl` and curated metadata-only baseline entries in workspace `pack/rules/safety_triggers.json` (stored at `rules/safety_triggers.json` in the Cargo Pack repo; strictly 8 keys with `incident_count >= 2`, no `worker`/`session_id`/`incidents`, and mandatory `1..30`-day TTL when `model == "default"`), allowing other harnesses/models and explicit `--allow-tier3` re-tests to proceed.
 - **Verified by:** Deterministic schema validation of `rules/safety_triggers.json` in pack CI (`security-gate.yml` and `release-pack.yml`) and exact-tuple filtering in `lts-fleet claim`.
+
+### AP-011: Unscoped `open Classical` at the top of a proof file
+- **Class:** `verification`
+- **Symptom:** Proof compiles and passes lint, but submitter axiom audit rejects it with `uses forbidden axioms: choice` (printing `choice` instead of `Classical.choice`).
+- **Root cause:** When the `Classical` namespace is open at the end of the file where `#print axioms` runs, Lean shortens `Classical.choice` to `choice`, which strict allowlist checks reject.
+- **Do instead:** Replace unscoped `open Classical` (including combined lists like `open Finset Classical Filter`) with `open scoped Classical` and write `Classical.choose` / `Classical.em` explicitly.
+- **Verified by:** Submitter axiom audit (`tools/check.sh`).
+
+### AP-012: Leaving `set_option Elab.async false` in production proofs
+- **Class:** `submission-gate`
+- **Symptom:** A file compiles locally in `lts-fleet compile` but fails `tools/lint.py` with forbidden option `Elab.`.
+- **Root cause:** `set_option Elab.async false` is permitted only for local scratch timing experiments and rejected by upstream lint.
+- **Do instead:** Wrap heavy `decide +kernel` chunks as sequential `PLift`-wrapped `private noncomputable def` definitions (`knowledge/LEAN4_PATTERNS.md` Pattern 25), and run `tools/lint.py` on the first generated file before batch compilation.
+- **Verified by:** `tools/lint.py` check in `lts-fleet compile` and submitter verification.
+
+### AP-013: Duplicate sibling lemmas, redundant bounds, or vacuous cutoff splits
+- **Class:** `submission-gate`
+- **Symptom:** Sibling leaves contain identical `def Hn` propositions/proof bodies, a finite cutoff residual (`M > C`) immediately implies the parent goal by instantiation at `max M (C + 1)`, or one parity/bound sibling already proves the parent.
+- **Root cause:** Splitting without intersecting inherited bounds or checking whether the remaining residual strictly weakens the goal creates zero-progress work and wastes submission capacity.
+- **Do instead:** Intersect all inherited ancestor bounds before writing certificates, compare normalized `def Hn` bodies across siblings (factor shared lemmas into a single local `have`), test whether any proposed residual implies the parent directly, and only keep reductions that close every obligation.
+- **Verified by:** Pre-handoff obligation checks and Blind Step-Back Critic sampling.
+
+### AP-014: Spending the daily upload cap on megabyte certificates under open tails
+- **Class:** `fleet-ops`
+- **Symptom:** Repeated `HTTP 429` `site_pending_cap` refusals (`at most 100 MB` rolling 24h allowance or `60 submissions/hr`) stall uploads across every submitter while retries hold `claims/send.lock`.
+- **Root cause:** Hex/lookup-table band certificates of 400 KB–1 MB+ consume a disproportionate share of the account's daily byte budget while leaving an unbounded open tail untouched.
+- **Do instead:** Target proof files under `100 KB`; reserve `100–400 KB` certificates strictly for closing the last open leaf under a parent; do not generate `>= 400 KB` band tables under an unbounded tail. Estimate total byte size before launching a generator.
+- **Verified by:** Shared `claims/site_upload_backoff.json` backoff across submitters and fleet dashboard upload-cap indicators.
+
+### AP-015: Multi-thousand-bit modular exponentiation inside one `decide +kernel` block
+- **Class:** `lean-kernel`
+- **Symptom:** Kernel verification terminates with `rc=137` (OOM / SIGKILL) against the 16 GB CI ceiling during large Fermat or modular-power checks.
+- **Root cause:** Evaluating multiple multi-thousand-bit modular exponentiations in one `by decide +kernel` theorem expands huge intermediate big-integer terms simultaneously.
+- **Do instead:** Chunk each case into a separate `private noncomputable def` returning `PLift`, reduce with bounded block exponentiation (`Nat.pow r 256 % m`), and strip any scratch profiler/async options before moving out of `scratch/`.
+- **Verified by:** `lts-fleet compile` peak-RSS checks and `tools/lint.py`.
+
+### AP-016: Burning compile slots on `#check` probe files instead of grepping local Mathlib
+- **Class:** `fleet-ops`
+- **Symptom:** Repeated short `rc=1` scratch compiles containing guessed `#check` identifiers consume remote/local compile queue slots and add 20–40 s per round-trip.
+- **Root cause:** Querying the compiler as a symbol search engine instead of inspecting local Mathlib source files on disk.
+- **Do instead:** Grep the local Mathlib checkout inside the workspace first (`< 1 s`), and reserve `lts-fleet compile` for real helper and proof type-checking.
+- **Verified by:** Compile telemetry and zero-progress compile audits.
+
+### AP-017: Blindly trusting `P0_own_partial` / `closes_root` tags or premature `misstated` skips
+- **Class:** `verification`
+- **Symptom:** Workers burn effort on unbounded open-conjecture tails or upstream `sorryAx`-tainted `.answer` definitions, or permanently skip faithful problems after a bounded search found no example.
+- **Root cause:** Treating queue priority tags as guarantees of closability, or treating absence of a small example as proof of a statement defect.
+- **Do instead:** Spend `< 1` minute checking parent definitions and `.answer` fields (`sorryAx`-tainted items get an objective skip; open-conjecture tails without a closing route get a structured `breaks_at` note). Before using `misstated`, compare the upstream source statement, docstring, and formal Lean definition side by side.
+- **Verified by:** `lts-fleet claim skip` objective-defect checks and Overseer/Critic audits.
+
+### AP-018: Unstaged prerequisites, huge reduction intermediates, or untracked `-c2+` statements
+- **Class:** `submission-gate`
+- **Symptom:** Child proof compiles fail in `< 2 s` with `unknown module prefix 'OMAReductions'`, reductions fail lint for hypotheses over 2,000 characters or forbidden helper `def`s, or direct proofs of newly added `-c2+` statements fail with `VERDICT_MISMATCH`.
+- **Root cause:** Compiling children before running `lts-fleet stage` to populate `OMAReductions/`, passing large residues between reduction hypotheses instead of keeping helper `def`s inside a `proofs/` file, or omitting parent/statement prerequisites during sparse checkout syncs.
+- **Do instead:** Always run `lts-fleet stage --target <reduction>.H1 --no-brief` after creating or editing a reduction before compiling children; keep large intermediate computations inside a single `proofs/<id>.lean` (where helper `def`s are allowed); verify parent paths exist on `upstream/main` via `git ls-tree --name-only` (and for `statements/<root>.lean` missing under GitHub backoff, retry `stage` after backoff or inspect local objects without bypassing race checks).
+- **Verified by:** `tools/lint.py`, `lts-fleet stage` prerequisite checks, and submitter parent verification.

@@ -655,7 +655,7 @@ From a finite set of harmonic solutions `(x, b, c)`:
 
 ### 70. Use kernel-cheap finite certificates inside COMPLETE proofs (`lts-fleet inline`)
 
-> **DEGENERATE-SPLIT GATE ACTIVE:** Do **NOT** create trivial small-prefix peel-offs (e.g. proving `n ≤ 300` while leaving the unreduced tail in `H2`), single-hypothesis re-wraps, or tautological splits — `lts-fleet atomic-submit` mechanically refuses those (`exit 2`, `DEGENERATE_REDUCTION_REFUSED`). Use these Lean 4 kernel speedup techniques inside standalone `proofs/<root>.lean` closures (inlined via `lts-fleet inline`), complete atomic bundles, or genuine multi-lemma structural decompositions.
+> **CLOSED-ONLY & DEGENERATE-SPLIT GATE ACTIVE:** Do **NOT** submit unclosed partial reductions (leaving any `H1..Hk` open), trivial small-prefix peel-offs (e.g. proving `n ≤ 300` while leaving the unreduced tail in `H2`), single-hypothesis re-wraps, or tautological splits — `lts-fleet atomic-submit` mechanically refuses those (`exit 2`). Use these Lean 4 kernel speedup techniques inside standalone `proofs/<root>.lean` closures (inlined via `lts-fleet inline`) or complete atomic bundles that close every declared `H1..Hk`.
 
 1. Pick any auxiliary bound `N` so every witness lies below a square `B²`. Prove one soundness lemma `tp_sound` or `tp_iff`: trial division by every `d < B` decides primality below `B²`, via `Nat.minFac_sq_le_self`.
 2. State a `table : ∀ n < N+1, n = 0 ∨ ∃ witness < bound, <Bool checks>` and close it with `decide +kernel`. Derive the finite subgoal by unpacking `table` and applying the soundness lemma, then combine it with the proof of the remaining cases inside the same proof file.

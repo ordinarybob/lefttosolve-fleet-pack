@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
-  "pack_version": "1.4.0",
+  "pack_version": "1.4.1",
   "min_fleet_version": "0.7.0",
   "repo": "ordinarybob/lefttosolve-fleet-pack",
-  "updated_utc": "2027-01-02T05:16:45Z",
+  "updated_utc": "2027-01-02T17:04:29Z",
   "files": [
     {
       "path": "intake/README.md",
@@ -20,8 +20,8 @@
     {
       "path": "knowledge/FLEET_SOP.md",
       "category": "fleet_sop",
-      "bytes": 23766,
-      "sha256": "4241a16c7dad784c43c64d6b8ca333e5a403347982a1c34e26779064a0c75d1a"
+      "bytes": 24720,
+      "sha256": "96692becd47d071cad0435b37aecc6350aa8b04c7a18b402449489e5c2bec373"
     },
     {
       "path": "knowledge/LEAN4_PATTERNS.md",
